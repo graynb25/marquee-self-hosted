@@ -1,0 +1,103 @@
+name: deploy-staging
+
+on:
+  push:
+    branches:
+      - staging
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-staging
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment: staging
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Require the staging branch
+        run: |
+          if [ "${GITHUB_REF_NAME}" != "staging" ]; then
+            echo "deploy-staging only runs from the staging branch." >&2
+            exit 1
+          fi
+
+      - name: Verify Dockerfile exists
+        run: |
+          if [ ! -f Dockerfile ]; then
+            echo "Dockerfile not found on this branch. The Dockerfile is required to build the staging image." >&2
+            exit 1
+          fi
+
+      - name: Resolve staging deploy webhook
+        id: webhook
+        env:
+          WEBHOOK_URL: ${{ secrets.STAGING_DEPLOY_WEBHOOK_URL }}
+          DEPLOY_TOKEN: ${{ secrets.STAGING_DEPLOY_TOKEN }}
+        run: |
+          if [ -z "$WEBHOOK_URL" ]; then
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [ -z "$DEPLOY_TOKEN" ]; then
+            echo "STAGING_DEPLOY_TOKEN is required when STAGING_DEPLOY_WEBHOOK_URL is set." >&2
+            exit 1
+          fi
+
+          echo "enabled=true" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Compute image name
+        id: meta
+        run: |
+          image=$(printf '%s' "ghcr.io/${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')
+          echo "image=${image}" >> "$GITHUB_OUTPUT"
+
+      - name: Build and push staging image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64
+          push: true
+          tags: |
+            ${{ steps.meta.outputs.image }}:staging
+            ${{ steps.meta.outputs.image }}:staging-${{ github.sha }}
+          cache-from: type=gha,scope=marquee-staging
+          cache-to: type=gha,mode=max,scope=marquee-staging
+
+      - name: Trigger staging deploy webhook
+        if: steps.webhook.outputs.enabled == 'true'
+        env:
+          WEBHOOK_URL: ${{ secrets.STAGING_DEPLOY_WEBHOOK_URL }}
+          DEPLOY_TOKEN: ${{ secrets.STAGING_DEPLOY_TOKEN }}
+          IMAGE: ${{ steps.meta.outputs.image }}:staging
+        run: |
+          if [ -z "$DEPLOY_TOKEN" ]; then
+            echo "STAGING_DEPLOY_TOKEN secret is not set in the staging environment." >&2
+            exit 1
+          fi
+
+          curl --fail-with-body -sS -X POST "$WEBHOOK_URL" \
+            -H "Authorization: Bearer $DEPLOY_TOKEN" \
+            -H "Content-Type: application/json" \
+            -d "{\"ref\":\"${GITHUB_REF_NAME}\",\"sha\":\"${GITHUB_SHA}\",\"image\":\"${IMAGE}\"}"

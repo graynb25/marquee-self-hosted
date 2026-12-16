@@ -31,6 +31,7 @@ The v0.1.0 release carries a `linux-amd64` image tar. The compose smoke used a p
 - [Per-user scoping](docs/PER-USER-SCOPING.md): users, tenants and the scoped data module.
 - [Container packaging](docs/CONTAINER-PACKAGING.md): the image, data volume, environment variables and front proxy.
 - [Release v0.1.0](docs/RELEASE-V0.1.0.md): the release record and its limits.
+- [Staging and release images](docs/STAGING.md): the GHCR images, the staging deploy webhook and its setup.
 
 ## License
 
