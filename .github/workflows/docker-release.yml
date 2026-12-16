@@ -1,0 +1,179 @@
+name: docker-release
+
+# Publishes the production container image from a GitHub release tag.
+#
+# Staging images are built on every push to `staging` by deploy-staging.yml. This
+# workflow is the release path: it builds the same Dockerfile from the tagged
+# commit, verifies that tag is on main and that VERSION matches, and pushes the
+# semver tags plus `latest` for the current stable release.
+#
+# `workflow_dispatch` exists to backfill a tag whose release predates this file.
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Release tag to publish, such as v0.1.0
+        required: true
+        type: string
+
+concurrency:
+  group: docker-release
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Resolve the release tag
+        id: release
+        env:
+          EVENT_TAG: ${{ github.event.release.tag_name }}
+          INPUT_TAG: ${{ inputs.release_tag }}
+          EVENT_PRERELEASE: ${{ github.event.release.prerelease }}
+        run: |
+          set -euo pipefail
+          tag="${EVENT_TAG:-$INPUT_TAG}"
+          tag="${tag#refs/tags/}"
+          if [ -z "$tag" ]; then
+            echo "::error::No release tag was supplied."
+            exit 1
+          fi
+          if ! [[ "$tag" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::$tag is not a vMAJOR.MINOR.PATCH release tag."
+            exit 1
+          fi
+          version="${BASH_REMATCH[1]}.${BASH_REMATCH[2]}.${BASH_REMATCH[3]}"
+          prerelease="${EVENT_PRERELEASE:-false}"
+          if [ -n "${BASH_REMATCH[4]:-}" ]; then
+            prerelease=true
+          fi
+          {
+            echo "tag=$tag"
+            echo "version=$version"
+            echo "major=${BASH_REMATCH[1]}"
+            echo "minor=${BASH_REMATCH[2]}"
+            echo "prerelease=$prerelease"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Check out the release tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.release.outputs.tag }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify the tag, version, and branch
+        id: verify
+        run: |
+          set -euo pipefail
+          git fetch origin main --no-tags
+          if ! git merge-base --is-ancestor HEAD FETCH_HEAD; then
+            echo "::error::${{ steps.release.outputs.tag }} is not on main."
+            exit 1
+          fi
+          file_version="$(tr -d '[:space:]' < VERSION)"
+          if [ "$file_version" != "${{ steps.release.outputs.version }}" ]; then
+            echo "::error::VERSION reads $file_version, but the tag is ${{ steps.release.outputs.version }}."
+            exit 1
+          fi
+          if [ ! -f Dockerfile ]; then
+            echo "::error::Dockerfile is missing from the release tag."
+            exit 1
+          fi
+          main_version="$(git show FETCH_HEAD:VERSION | tr -d '[:space:]')"
+          if [ "$main_version" = "${{ steps.release.outputs.version }}" ]; then
+            echo "current=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "current=false" >> "$GITHUB_OUTPUT"
+          fi
+          echo "revision=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Compute the image name
+        id: image
+        run: |
+          image=$(printf '%s' "ghcr.io/${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')
+          echo "name=$image" >> "$GITHUB_OUTPUT"
+
+      - name: Prepare the image tags
+        id: tags
+        env:
+          IMAGE: ${{ steps.image.outputs.name }}
+          VERSION: ${{ steps.release.outputs.version }}
+          MAJOR: ${{ steps.release.outputs.major }}
+          MINOR: ${{ steps.release.outputs.minor }}
+          PRERELEASE: ${{ steps.release.outputs.prerelease }}
+          CURRENT: ${{ steps.verify.outputs.current }}
+        run: |
+          set -euo pipefail
+          {
+            echo "value<<TAGS_EOF"
+            echo "${IMAGE}:${VERSION}"
+            if [ "$PRERELEASE" != "true" ] && [ "$CURRENT" = "true" ]; then
+              echo "${IMAGE}:${MAJOR}.${MINOR}"
+              echo "${IMAGE}:${MAJOR}"
+              echo "${IMAGE}:latest"
+            fi
+            echo "TAGS_EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Prepare the image labels
+        id: labels
+        env:
+          VERSION: ${{ steps.release.outputs.version }}
+          REVISION: ${{ steps.verify.outputs.revision }}
+        run: |
+          set -euo pipefail
+          {
+            echo "value<<LABELS_EOF"
+            echo "org.opencontainers.image.title=Marquee Self-Hosted"
+            echo "org.opencontainers.image.description=Self-hosted multi-user Marquee server and web frontend"
+            echo "org.opencontainers.image.version=${VERSION}"
+            echo "org.opencontainers.image.revision=${REVISION}"
+            echo "org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}"
+            echo "org.opencontainers.image.licenses=MIT"
+            echo "LABELS_EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Build and push the production image
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.tags.outputs.value }}
+          labels: ${{ steps.labels.outputs.value }}
+          cache-from: type=gha,scope=marquee-release
+          cache-to: type=gha,mode=max,scope=marquee-release
+
+      - name: Summarize the published image
+        run: |
+          {
+            echo "## Production image"
+            echo ""
+            echo "Version: ${{ steps.release.outputs.version }}"
+            echo ""
+            echo '```text'
+            echo "${{ steps.tags.outputs.value }}"
+            echo '```'
+            echo ""
+            echo "Digest: \`${{ steps.build.outputs.digest }}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
