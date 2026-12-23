@@ -215,6 +215,80 @@ pub fn remove_community(conn: &Connection, tenant_id: i64, id: &str) -> AppResul
     Ok(())
 }
 
+/// Copy community rows from the source tenant into other tenants, so a package
+/// the install owner added is usable by everyone. The code and manifest come
+/// from the source row in the same statement. A new copy starts disabled. An
+/// existing copy keeps its enabled flag, storage and logs, and changes only
+/// when the code or manifest differs. Built-in rows and the maintenance tenant
+/// are never written. `extension_id` and `target_tenant_id` narrow the copy to
+/// one package or one tenant; `None` means all of them.
+pub fn share_community(
+    conn: &Connection,
+    source_tenant_id: i64,
+    extension_id: Option<&str>,
+    target_tenant_id: Option<i64>,
+) -> AppResult<usize> {
+    let changed = conn.execute(
+        "INSERT INTO extensions
+           (tenant_id, id, name, version, api_version, kind, manifest_json, code,
+            code_sha256, trust, enabled, storage_kb, installed_at, updated_at)
+         SELECT t.id, src.id, src.name, src.version, src.api_version, src.kind,
+                src.manifest_json, src.code, src.code_sha256, 'community', 0,
+                src.storage_kb, ?4, ?4
+         FROM extensions src
+         JOIN tenants t ON t.id <> src.tenant_id AND t.id <> ?5
+         WHERE src.tenant_id = ?1
+           AND src.trust = 'community'
+           AND (?2 IS NULL OR src.id = ?2)
+           AND (?3 IS NULL OR t.id = ?3)
+         ON CONFLICT(tenant_id, id) DO UPDATE SET
+           name = excluded.name,
+           version = excluded.version,
+           api_version = excluded.api_version,
+           manifest_json = excluded.manifest_json,
+           code = excluded.code,
+           code_sha256 = excluded.code_sha256,
+           storage_kb = excluded.storage_kb,
+           updated_at = excluded.updated_at,
+           last_error = NULL,
+           last_health_at = NULL,
+           last_health_ok = NULL,
+           last_health_message = NULL
+         WHERE extensions.trust = 'community'
+           AND (extensions.code IS NOT excluded.code
+                OR extensions.code_sha256 IS NOT excluded.code_sha256
+                OR extensions.manifest_json IS NOT excluded.manifest_json)",
+        rusqlite::params![
+            source_tenant_id,
+            extension_id,
+            target_tenant_id,
+            now_secs(),
+            crate::db::scoped::MAINTENANCE_TENANT_ID
+        ],
+    )?;
+    Ok(changed)
+}
+
+/// Delete one community package from every tenant except the source tenant
+/// and the maintenance tenant. Storage and logs cascade per tenant. Built-in
+/// rows are never touched.
+pub fn unshare_community(
+    conn: &Connection,
+    source_tenant_id: i64,
+    extension_id: &str,
+) -> AppResult<usize> {
+    let removed = conn.execute(
+        "DELETE FROM extensions
+         WHERE id = ?1 AND trust = 'community' AND tenant_id <> ?2 AND tenant_id <> ?3",
+        rusqlite::params![
+            extension_id,
+            source_tenant_id,
+            crate::db::scoped::MAINTENANCE_TENANT_ID
+        ],
+    )?;
+    Ok(removed)
+}
+
 pub fn set_last_error(
     conn: &Connection,
     tenant_id: i64,

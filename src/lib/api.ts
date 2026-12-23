@@ -841,6 +841,8 @@ export interface ExtensionInfo {
    */
   embedResolver: boolean;
   aether?: AetherMeta | null;
+  /** True on a member's copy of a package the install owner added. */
+  ownerManaged?: boolean;
 }
 
 export interface AetherImportResult {

@@ -3,24 +3,35 @@ use std::sync::Arc;
 
 use marquee_self_hosted_lib::db::Db;
 use marquee_self_hosted_lib::image_cache::ImageCache;
+use marquee_self_hosted_lib::profiling::{self, Profiler, ProfilingConfig};
 use marquee_self_hosted_lib::security::keyring;
 use marquee_self_hosted_lib::server::config::ServerConfig;
-use marquee_self_hosted_lib::server::{console, router, ServerState};
+use marquee_self_hosted_lib::server::{console, router_with_profiling, ServerState};
 use marquee_self_hosted_lib::state::AppState;
+use tracing_subscriber::fmt::format::FmtSpan;
 use tracing_subscriber::EnvFilter;
 
-fn init_tracing() {
+/// With profiling on, closed spans log their busy and idle time. The invoke
+/// span is at debug level, so it shows only when RUST_LOG asks for debug.
+fn init_tracing(span_timings: bool) {
     let filter = EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| EnvFilter::new("marquee_self_hosted_lib=info"));
+    let span_events = if span_timings {
+        FmtSpan::CLOSE
+    } else {
+        FmtSpan::NONE
+    };
     let _ = tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_target(false)
+        .with_span_events(span_events)
         .try_init();
 }
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    init_tracing();
+    let profiling_config = ProfilingConfig::from_env();
+    init_tracing(matches!(profiling_config, Ok(Some(_))));
 
     let args: Vec<String> = std::env::args().skip(1).collect();
     if let Some(code) = console::run_if_requested(&args) {
@@ -29,6 +40,14 @@ async fn main() -> ExitCode {
 
     let config = match ServerConfig::from_env() {
         Ok(config) => config,
+        Err(message) => {
+            eprintln!("configuration error: {message}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let profiler = match profiling_config {
+        Ok(Some(profiling_config)) => Some(Arc::new(Profiler::new(profiling_config))),
+        Ok(None) => None,
         Err(message) => {
             eprintln!("configuration error: {message}");
             return ExitCode::FAILURE;
@@ -91,7 +110,13 @@ async fn main() -> ExitCode {
         app: Arc::new(state),
         dist_dir: config.dist_dir.clone(),
     };
-    let app = router(server_state, config.front_proxy.clone());
+    if let Some(profiler) = &profiler {
+        if let Err(message) = profiling::start(Arc::clone(profiler)).await {
+            eprintln!("profiling could not start: {message}");
+            return ExitCode::FAILURE;
+        }
+    }
+    let app = router_with_profiling(server_state, config.front_proxy.clone(), profiler);
 
     let listener = match tokio::net::TcpListener::bind(config.bind_addr).await {
         Ok(listener) => listener,

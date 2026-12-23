@@ -13,6 +13,7 @@ pub mod jellyfin;
 pub mod media_server_url;
 pub mod player;
 pub mod plex;
+pub mod profiling;
 pub mod proxy;
 pub mod security;
 pub mod server;

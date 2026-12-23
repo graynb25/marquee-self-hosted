@@ -158,7 +158,11 @@ impl StremioUpstream for RealStremioUpstream {
         let version = version.to_string();
         Box::pin(async move {
             let parsed = client::validate_manifest_url(&url)?;
-            client::fetch_manifest(&parsed, &version).await
+            timed_upstream(
+                "stremio_manifest",
+                client::fetch_manifest(&parsed, &version),
+            )
+            .await
         })
     }
 
@@ -175,7 +179,11 @@ impl StremioUpstream for RealStremioUpstream {
         let version = version.to_string();
         Box::pin(async move {
             let http = resolve::streams_client(&version)?;
-            resolve::fetch_addon_streams(&http, &base, &stremio_type, &video_id).await
+            timed_upstream(
+                "stremio_streams",
+                resolve::fetch_addon_streams(&http, &base, &stremio_type, &video_id),
+            )
+            .await
         })
     }
 
@@ -192,9 +200,31 @@ impl StremioUpstream for RealStremioUpstream {
         let version = version.to_string();
         Box::pin(async move {
             let http = client::meta_client(&version)?;
-            client::fetch_meta_json(&http, &base, &stremio_type, &item_id).await
+            timed_upstream(
+                "stremio_meta",
+                client::fetch_meta_json(&http, &base, &stremio_type, &item_id),
+            )
+            .await
         })
     }
+}
+
+/// Time a whole addon fetch, redirects and body included, when profiling is
+/// on. The outcome is the error code, never the addon URL.
+async fn timed_upstream<T>(
+    service: &str,
+    call: impl Future<Output = AppResult<T>>,
+) -> AppResult<T> {
+    let Some(started) = crate::profiling::timer() else {
+        return call.await;
+    };
+    let result = call.await;
+    let outcome = match &result {
+        Ok(_) => "ok",
+        Err(error) => error.code.as_str(),
+    };
+    crate::profiling::observe_upstream(service, outcome, started);
+    result
 }
 
 #[derive(Clone)]

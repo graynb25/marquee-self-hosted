@@ -151,6 +151,10 @@ pub struct ExtensionInfo {
     pub embed_resolver: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aether: Option<crate::ext::manifest::AetherMeta>,
+    /// True on a member's copy of a package the install owner added. The
+    /// member can enable and use it but cannot change or remove it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub owner_managed: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -546,7 +550,11 @@ impl ExtensionService {
                 // The same source order the desktop list uses, so the picker
                 // and autoplay see preferred sources first.
                 order_source_rows(&mut rows, false);
-                Ok(rows.iter().map(info_from_row).collect())
+                let managed = db::scoped::owner_managed_ids(conn, scope)?;
+                Ok(rows
+                    .iter()
+                    .map(|row| owner_managed_info(row, &managed))
+                    .collect())
             })
             .await
     }
@@ -608,37 +616,60 @@ impl ExtensionService {
                 "The inspected package changed before install. Choose the file again.",
             ));
         }
-        self.db
+        let extension_id = package.manifest.id.clone();
+        let (info, shared) = self
+            .db
             .run(move |conn| {
+                let transaction = conn.transaction()?;
                 let row = crate::db::scoped::extension_install_community(
-                    conn,
+                    &transaction,
                     scope,
                     &package.manifest,
                     &package.code,
                     &package.code_sha256(),
                 )?;
-                Ok(info_from_row(&row))
+                let shared =
+                    crate::db::scoped::extension_share_from_owner(&transaction, scope, &row.id)?;
+                transaction.commit()?;
+                Ok((info_from_row(&row), shared))
             })
-            .await
+            .await?;
+        self.forget_verify_results(scope, &extension_id, shared > 0)
+            .await;
+        Ok(info)
     }
 
     pub async fn remove_scoped(&self, scope: Scope, extension_id: String) -> AppResult<()> {
-        self.db
+        let shared = self
+            .db
             .run({
                 let id = extension_id.clone();
-                move |conn| crate::db::scoped::extension_remove_community(conn, scope, &id)
+                move |conn| {
+                    let transaction = conn.transaction()?;
+                    let shared =
+                        crate::db::scoped::owner_tenant_id(&transaction)? == Some(scope.tenant_id);
+                    crate::db::scoped::extension_remove_community(&transaction, scope, &id)?;
+                    transaction.commit()?;
+                    Ok(shared)
+                }
             })
             .await?;
-        // A removed package must never keep serving cached probe results. Only
-        // the caller's tenant slot is cleared; another tenant's row with the
-        // same extension id is not this caller's data.
+        // A removed package must never keep serving cached probe results.
+        self.forget_verify_results(scope, &extension_id, shared)
+            .await;
+        Ok(())
+    }
+
+    /// Drop cached probe results for one package. Only the caller's tenant slot
+    /// is cleared unless the owner's change reached every tenant, in which case
+    /// every tenant's copy of that package changed too.
+    async fn forget_verify_results(&self, scope: Scope, extension_id: &str, every_tenant: bool) {
         self.verify_cache
             .lock()
             .await
             .retain(|(tenant, id, _, _, _, _), _| {
-                !(*tenant == scope.tenant_id && id == &extension_id)
+                !(id == extension_id && (every_tenant || *tenant == scope.tenant_id))
             });
-        Ok(())
     }
 
     /// The web Aether import. Owner-only, from the verified subject scope.
@@ -812,26 +843,40 @@ impl ExtensionService {
             let code_clone = code.clone();
             let code_sha_clone = code_sha.clone();
             let log_line = log_line.to_string();
-            self.db
+            let shared = self
+                .db
                 .run(move |conn| {
+                    let transaction = conn.transaction()?;
                     let existing =
-                        crate::db::scoped::extension_get(conn, scope, &manifest_clone.id)?;
+                        crate::db::scoped::extension_get(&transaction, scope, &manifest_clone.id)?;
                     let row = crate::db::scoped::extension_install_community(
-                        conn,
+                        &transaction,
                         scope,
                         &manifest_clone,
                         &code_clone,
                         &code_sha_clone,
                     )?;
                     if existing.is_none() {
-                        db::extensions::set_enabled(conn, scope.tenant_id, &row.id, false)?;
+                        db::extensions::set_enabled(&transaction, scope.tenant_id, &row.id, false)?;
                     }
                     crate::db::scoped::extension_insert_log(
-                        conn, scope, &row.id, "info", &log_line,
+                        &transaction,
+                        scope,
+                        &row.id,
+                        "info",
+                        &log_line,
                     )?;
-                    Ok::<_, AppError>(())
+                    let shared = crate::db::scoped::extension_share_from_owner(
+                        &transaction,
+                        scope,
+                        &row.id,
+                    )?;
+                    transaction.commit()?;
+                    Ok::<_, AppError>(shared)
                 })
                 .await?;
+            self.forget_verify_results(scope, &manifest.id, shared > 0)
+                .await;
             installed_ids.push(manifest.id.clone());
         }
         if installed_ids.is_empty() {
@@ -954,7 +999,8 @@ impl ExtensionService {
             .run(move |conn| {
                 let row =
                     crate::db::scoped::extension_set_enabled(conn, scope, &extension_id, enabled)?;
-                Ok(info_from_row(&row))
+                let managed = db::scoped::owner_managed_ids(conn, scope)?;
+                Ok(owner_managed_info(&row, &managed))
             })
             .await
     }
@@ -1038,6 +1084,7 @@ impl ExtensionService {
         };
 
         let id = extension_id.clone();
+        let queued = crate::profiling::timer();
         let permit = self
             .calls
             .acquire()
@@ -1045,10 +1092,21 @@ impl ExtensionService {
             .map_err(|_| AppError::internal("The extension host is unavailable."))?;
         let lock = self.extension_lock(scope, &id).await;
         let _guard = lock.lock().await;
+        if let Some(queued) = queued {
+            crate::profiling::observe(
+                &crate::profiling::registry::EXTENSION_WAIT,
+                &[("extension", id.as_str()), ("op", op.as_str())],
+                queued.elapsed().as_secs_f64(),
+            );
+        }
+        let started = crate::profiling::timer();
         let db = self.db.clone();
         let result = tokio::task::spawn_blocking(move || run_blocking(&db, scope, &id, op, args))
             .await
             .map_err(|_| AppError::internal("The extension worker stopped unexpectedly."));
+        if let Some(started) = started {
+            crate::profiling::note(crate::profiling::Phase::Extension, started.elapsed());
+        }
         drop(permit);
         result?
     }
@@ -2747,6 +2805,12 @@ fn check_imdb_id(raw: &str) -> AppResult<()> {
     Ok(())
 }
 
+fn owner_managed_info(row: &ExtensionRow, managed: &HashSet<String>) -> ExtensionInfo {
+    let mut info = info_from_row(row);
+    info.owner_managed = managed.contains(&row.id);
+    info
+}
+
 pub(crate) fn info_from_row(row: &ExtensionRow) -> ExtensionInfo {
     let manifest = Manifest::from_json(&row.manifest_json).ok();
     ExtensionInfo {
@@ -2799,6 +2863,7 @@ pub(crate) fn info_from_row(row: &ExtensionRow) -> ExtensionInfo {
         aether: manifest
             .as_ref()
             .and_then(|manifest| manifest.aether.clone()),
+        owner_managed: false,
     }
 }
 

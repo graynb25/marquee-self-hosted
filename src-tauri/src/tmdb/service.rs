@@ -477,6 +477,7 @@ impl TmdbService {
         if let Some(row) = &cached {
             if row.is_fresh(now) {
                 if let Ok(value) = serde_json::from_str::<Value>(&row.body) {
+                    record_cache(kind, "fresh");
                     return Ok(Fetched {
                         value,
                         stale: false,
@@ -500,6 +501,7 @@ impl TmdbService {
                 if let Some(row) = cached {
                     if now <= row.fetched_at.saturating_add(stale_secs) {
                         if let Ok(value) = serde_json::from_str::<Value>(&row.body) {
+                            record_cache(kind, "stale");
                             return Ok(Fetched {
                                 value,
                                 stale: true,
@@ -526,6 +528,7 @@ impl TmdbService {
                         "TMDB returned a cached response that could not be read.",
                     )
                 })?;
+                record_cache(kind, "revalidated");
                 return Ok(Fetched {
                     value,
                     stale: false,
@@ -541,6 +544,7 @@ impl TmdbService {
             ));
         };
 
+        record_cache(kind, "miss");
         let row = CacheRow {
             key: key.clone(),
             kind: kind.to_string(),
@@ -564,6 +568,15 @@ impl TmdbService {
             fetched_at: now,
         })
     }
+}
+
+/// The cache kind is a fixed name chosen by each caller, never a key or path.
+fn record_cache(kind: &str, result: &str) {
+    crate::profiling::add(
+        &crate::profiling::registry::CACHE_LOOKUPS,
+        &[("cache", "tmdb"), ("kind", kind), ("result", result)],
+        1,
+    );
 }
 
 fn normalize_air_episode(raw: &EpisodeAirRaw) -> AirEpisode {

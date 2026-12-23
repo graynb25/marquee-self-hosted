@@ -52,6 +52,9 @@ impl AppState {
         };
 
         db.with_conn(|conn| crate::ext::builtin::install(conn))?;
+        // Packages the owner added before instance-wide sharing existed reach
+        // every tenant here, disabled for anyone who did not have them yet.
+        db.with_conn(|conn| crate::db::scoped::share_owner_packs(conn, None))?;
         let tmdb = TmdbService::new(db.clone(), version, credential)?;
         Ok(Self {
             db: db.clone(),

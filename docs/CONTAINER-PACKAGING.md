@@ -55,6 +55,7 @@ The server reads these names. Values are deployment input and are never written 
 | `APP_SECRET_KEY` | Deployment key for encrypted secret storage. | None. Without it encrypted secret writes fail closed. |
 | `MARQUEE_SECRET_STORE_PATH` | Optional override for the secret store file. | `<data folder>/marquee-secret-store.json`. |
 | `RUST_LOG` | Rust log filter for the server runtime. | Optional; the server falls back to `marquee_self_hosted_lib=info`. |
+| `MARQUEE_PROFILING` | Opt-in profiling mode. Its options, including the metrics-only listener `MARQUEE_METRICS_BIND_ADDR`, are in [Profiling](PROFILING.md). | Off. |
 
 `compose.example.yaml` lists `APP_SECRET_KEY`, `FRONT_PROXY_SHARED_SECRET` and `RUST_LOG` as names only. Compose takes their values from the host environment or an untracked env file.
 

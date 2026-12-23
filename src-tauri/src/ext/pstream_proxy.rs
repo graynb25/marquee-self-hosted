@@ -1149,7 +1149,8 @@ async fn forward_entry(
     let is_playlist_hint = entry.url.path().to_ascii_lowercase().ends_with(".m3u8");
     let mut upstream = entry.url.clone();
     for _ in 0..=MAX_REDIRECTS {
-        let mut response = match send_upstream(
+        let started = crate::profiling::timer();
+        let sent = send_upstream(
             &state.client,
             &upstream,
             UpstreamRequest {
@@ -1162,8 +1163,15 @@ async fn forward_entry(
                 tenant_id,
             },
         )
-        .await
-        {
+        .await;
+        if let Some(started) = started {
+            let outcome = match &sent {
+                Ok(response) => crate::profiling::status_outcome(response.status().as_u16()),
+                Err(_) => "network_error",
+            };
+            crate::profiling::observe_upstream("extension_stream", outcome, started);
+        }
+        let mut response = match sent {
             Ok(response) => response,
             Err(_) => return plain(StatusCode::BAD_GATEWAY, "The stream request failed."),
         };

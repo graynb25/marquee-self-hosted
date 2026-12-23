@@ -399,3 +399,51 @@ Status as of 2026-12-11. This is the final live proof of the same plan (`654d0ea
 Unverified: caption rendering, audio output, GoT playback while the upstream is down, a member-role user, and any browser other than Edge. No product defect was found.
 
 Cleanup: the server and proxy were stopped, the ports were no longer listening, the temp folder was deleted and no background process remained. The verification left `git status` unchanged: no tracked file changed and nothing was staged.
+
+## Instance-wide owner packs
+
+Status as of 2026-12-22. This slice is an outside contribution from Mike Bros. Before it, a community pack reached nobody but the owner: members cannot install, and the owner's install lived only in the owner's tenant. The owner's stated intent is that the owner controls which packs are added and everyone can use them. Moving members into the owner's tenant was rejected, because library, playback state and history are keyed by tenant and everyone would share one watch history.
+
+### Owner approval (2026-12-23)
+
+The owner approved instance-wide owner packs for this small trusted homelab on
+2026-12-23. Updates keep each tenant's enabled flag without a re-consent
+reset, so a member who turned a pack on stays on after the owner updates it.
+The honest limits and residuals recorded above still apply.
+
+### Design
+
+- Packs stay per tenant under `PRIMARY KEY (tenant_id, id)`, the same shape built-ins use. No new table and no migration were added.
+- The owner's tenant is the only source. `db::scoped::owner_tenant_id` reads it from `users.role` and `tenant_members`, and answers none when no owner exists or the owner has more than one membership, so an ambiguous owner shares nothing.
+- `db::extensions::share_community` copies community rows from the owner's tenant into the other tenants in one `INSERT ... SELECT ... ON CONFLICT(tenant_id, id)` statement, so the code and manifest come only from the owner's row. Built-in rows, rows with any other trust and the maintenance tenant are never written.
+- A new copy starts disabled. A member enables their own copy, which keeps the consent rule: nobody runs a package they did not turn on. The owner's own row keeps the existing rule, enabled after a consented `.mqx` install and disabled after an Aether import.
+- A same-id update rewrites code, manifest and quotas in every tenant and clears each copy's last error and health result. Each tenant keeps its enabled flag, storage and logs. A copy whose code and manifest already match is not touched.
+- An owner remove deletes the package from every tenant except the maintenance tenant. Storage and logs cascade per tenant through the existing composite foreign keys.
+- `join_member` copies the owner's packs into the new tenant right after the built-ins, inside the same claim transaction.
+- `AppState::new` runs the same copy for every tenant at startup, after the built-in seeding. That backfills packs the owner installed before this slice, and it is idempotent.
+- Install, Aether import and remove run in one transaction per package, so the owner's row and every copy change together. The verify cache is cleared for every tenant when the owner's change reached other tenants.
+
+### Unchanged boundaries
+
+- `extension_install`, `extension_remove` and `aether_pack_import` are still owner-only, with the role read from `users.role`. A role or `tenantId` in the body is refused by `deny_unknown_fields`, and a role or tenant header is ignored.
+- The scoped helpers share or unshare only when the caller is the owner acting in the owner's tenant. A member scope that reached them would change only its own tenant.
+- Enabled flag, storage, logs, health, last error and the verify cache stay per tenant. Trust is assigned by the server. Built-ins are unchanged.
+
+### Wire and frontend
+
+- `ExtensionInfo` gains `ownerManaged`, sent only when true: on a member's community row whose id the owner's tenant also holds as community. It reveals nothing beyond rows the member already has. No code or manifest JSON reaches the wire.
+- `ExtensionsPage.svelte` shows an "Added by the server owner" badge on such rows and hides their Remove button. The owner's remove prompt now says the package is removed for everyone. The server still enforces both rules.
+
+### Tests and gate
+
+Five new tests and one updated test. In `src-tauri/src/server/mod.rs`: an owner install reaches the member disabled with the same code hash; each tenant toggles its own copy; storage and logs stay in the tenant that wrote them; an update changes the code everywhere and keeps the member's flag, storage and logs; a member who joins later gets the current version; and an owner remove clears every tenant's rows, storage and logs while built-ins stay. A second test proves a member cannot install or remove with a smuggled role or `tenantId` in the body or in headers. In `src-tauri/src/db/scoped.rs`: the startup backfill copies once, starts disabled, is idempotent and skips the maintenance tenant; a member scope never shares or unshares; and no owner or an ambiguous owner shares nothing. The Phase 4 Aether import test now expects the member's disabled copy and an empty member log view instead of not found.
+
+Gate run on this tree: `cargo fmt --check` clean, `cargo clippy --all-targets -- -D warnings` clean, `cargo test` 695 passed, 0 failed, 3 ignored, `pnpm check` 0 errors and 0 warnings, `pnpm test` 9 passed, `pnpm build` exit 0 with only the pre-existing chunk-size warning. `dist` was restored after the build.
+
+### Honest limits and residuals
+
+- No live browser run and no real front proxy run in this slice.
+- The startup backfill is tested through `share_owner_packs`, not through a restart of the real server binary on an on-disk database.
+- A community row a member tenant already held before this slice, under an id the current owner does not have, stays in that tenant. That can only happen after a console role transfer. Under an id the owner does have, the owner's code replaces it at startup.
+- After a console role transfer, the new owner's tenant becomes the source. Packs the old owner added are already in every tenant, so nothing is lost.
+- Per-tenant copies multiply stored code by the number of tenants. For a homelab that is small, and it keeps every runtime path tenant-bound without a second lookup.

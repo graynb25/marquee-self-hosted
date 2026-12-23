@@ -95,6 +95,19 @@ fn write_atomic_temp(path: &std::path::Path, raw: &str) -> std::io::Result<()> {
 }
 
 fn read_entry(user: &str) -> AppResult<Option<String>> {
+    let started = crate::profiling::timer();
+    let result = read_entry_inner(user);
+    if let Some(started) = started {
+        crate::profiling::observe(
+            &crate::profiling::registry::SECRET_READ,
+            &[],
+            started.elapsed().as_secs_f64(),
+        );
+    }
+    result
+}
+
+fn read_entry_inner(user: &str) -> AppResult<Option<String>> {
     let _guard = STORE_LOCK
         .lock()
         .map_err(|_| AppError::keyring_unavailable())?;

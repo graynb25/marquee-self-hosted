@@ -138,14 +138,30 @@ impl AniListClient {
     }
 
     async fn post(&self, query: &str, variables: Value) -> AppResult<Value> {
+        let waited = crate::profiling::timer();
         self.limiter.acquire().await;
+        if let Some(waited) = waited {
+            crate::profiling::observe(
+                &crate::profiling::registry::UPSTREAM_RATE_WAIT,
+                &[("service", "anilist")],
+                waited.elapsed().as_secs_f64(),
+            );
+        }
+        let started = crate::profiling::timer();
         let response = self
             .http
             .post(self.endpoint.clone())
             .json(&json!({ "query": query, "variables": variables }))
             .send()
-            .await
-            .map_err(network_error)?;
+            .await;
+        if let Some(started) = started {
+            let outcome = match &response {
+                Ok(response) => crate::profiling::status_outcome(response.status().as_u16()),
+                Err(_) => "network_error",
+            };
+            crate::profiling::observe_upstream("anilist", outcome, started);
+        }
+        let response = response.map_err(network_error)?;
         let status = response.status();
         if status == StatusCode::TOO_MANY_REQUESTS {
             let retry_after = response

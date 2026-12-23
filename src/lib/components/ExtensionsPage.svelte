@@ -793,7 +793,7 @@
         <div class="panel-head">
           <div>
             <h2 id="installed-title">Installed extensions</h2>
-            <p>Packages are stored in SQLite and run in a fresh QuickJS context per call. Everyone can list, toggle, play, check health, verify and read logs. Only the install owner can install, remove or import, and the server checks that role.</p>
+            <p>Packages are stored in SQLite and run in a fresh QuickJS context per call. Everyone can list, toggle, play, check health, verify and read logs. Only the install owner can install, remove or import, and the server checks that role. A package the owner adds reaches everyone disabled, and each person enables their own copy.</p>
           </div>
           <span class="state-summary num">
             {extensions.length} {extensions.length === 1 ? "package" : "packages"}
@@ -826,6 +826,9 @@
                     <span class="enabled-badge" class:on={extension.enabled}>
                       {extension.enabled ? "Enabled" : "Disabled"}
                     </span>
+                    {#if extension.ownerManaged}
+                      <span class="enabled-badge">Added by the server owner</span>
+                    {/if}
                     {#if !backend && extension.trust !== "builtin"}
                       <span class="preview-badge">Preview data</span>
                     {/if}
@@ -930,9 +933,9 @@
                   <Icon name="chevron-right" size={14} />
                   Logs
                 </button>
-                {#if extension.trust !== "builtin"}
+                {#if extension.trust !== "builtin" && !extension.ownerManaged}
                   {#if pendingRemoveId === extension.id}
-                    <span class="confirm-note">Remove its storage and logs?</span>
+                    <span class="confirm-note">Remove it for everyone, with all storage and logs?</span>
                     <button class="button-danger" onclick={() => void removeExtension(extension)}>
                       <Icon name="trash" size={14} />
                       Remove

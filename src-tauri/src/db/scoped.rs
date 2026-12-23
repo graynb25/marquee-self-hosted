@@ -170,6 +170,7 @@ fn join_member(conn: &Connection, subject: &str) -> AppResult<Scope> {
         rusqlite::params![tenant_id, user_id, now],
     )?;
     crate::ext::builtin::install_for_tenant(conn, tenant_id)?;
+    share_owner_packs(conn, Some(tenant_id))?;
     Ok(Scope { user_id, tenant_id })
 }
 
@@ -518,6 +519,87 @@ pub fn user_is_owner(conn: &Connection, scope: Scope) -> AppResult<bool> {
     Ok(owner)
 }
 
+/// The tenant of the install owner, read from users.role and tenant_members.
+/// None when no owner exists or the owner does not resolve to exactly one
+/// tenant, so an ambiguous owner shares nothing.
+pub fn owner_tenant_id(conn: &Connection) -> AppResult<Option<i64>> {
+    let mut statement = conn.prepare(
+        "SELECT tm.tenant_id
+         FROM users u
+         JOIN tenant_members tm ON tm.user_id = u.id
+         WHERE u.role = 'owner'
+         LIMIT 2",
+    )?;
+    let tenants = statement
+        .query_map([], |row| row.get::<_, i64>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(match tenants.as_slice() {
+        [tenant_id] if *tenant_id != MAINTENANCE_TENANT_ID => Some(*tenant_id),
+        _ => None,
+    })
+}
+
+/// Whether the caller is the install owner acting in the owner's tenant. Only
+/// then may a change to a community package reach other tenants.
+fn is_owner_tenant(conn: &Connection, scope: Scope) -> AppResult<bool> {
+    if scope.tenant_id == MAINTENANCE_TENANT_ID || !user_is_owner(conn, scope)? {
+        return Ok(false);
+    }
+    Ok(owner_tenant_id(conn)? == Some(scope.tenant_id))
+}
+
+/// Copy the owner's community packages into other tenants. Startup passes
+/// `None` to backfill every tenant, and a member join passes the new tenant.
+/// The source is always the owner's tenant, never a request value.
+pub fn share_owner_packs(conn: &Connection, target_tenant_id: Option<i64>) -> AppResult<usize> {
+    let Some(owner_tenant) = owner_tenant_id(conn)? else {
+        return Ok(0);
+    };
+    crate::db::extensions::share_community(conn, owner_tenant, None, target_tenant_id)
+}
+
+/// The caller's community package ids that the owner's tenant also holds.
+/// Empty for the owner. Only ids the caller already has are returned, so
+/// nothing else about the owner's tenant is revealed.
+pub fn owner_managed_ids(
+    conn: &Connection,
+    scope: Scope,
+) -> AppResult<std::collections::HashSet<String>> {
+    let Some(owner_tenant) = owner_tenant_id(conn)? else {
+        return Ok(Default::default());
+    };
+    if owner_tenant == scope.tenant_id {
+        return Ok(Default::default());
+    }
+    let mut statement = conn.prepare(
+        "SELECT mine.id
+         FROM extensions mine
+         JOIN extensions owner ON owner.tenant_id = ?2 AND owner.id = mine.id
+         WHERE mine.tenant_id = ?1
+           AND mine.trust = 'community'
+           AND owner.trust = 'community'",
+    )?;
+    let ids = statement
+        .query_map(rusqlite::params![scope.tenant_id, owner_tenant], |row| {
+            row.get::<_, String>(0)
+        })?
+        .collect::<Result<_, _>>()?;
+    Ok(ids)
+}
+
+/// After the owner installs or updates a community package, copy it to every
+/// other tenant. A caller who is not the owner shares nothing.
+pub fn extension_share_from_owner(
+    conn: &Connection,
+    scope: Scope,
+    extension_id: &str,
+) -> AppResult<usize> {
+    if !is_owner_tenant(conn, scope)? {
+        return Ok(0);
+    }
+    crate::db::extensions::share_community(conn, scope.tenant_id, Some(extension_id), None)
+}
+
 /// Toggle one extension in the caller's tenant and return the updated row.
 pub fn extension_set_enabled(
     conn: &Connection,
@@ -531,13 +613,21 @@ pub fn extension_set_enabled(
 }
 
 /// Remove one community extension from the caller's tenant. The built-in row
-/// is protected and a cross-tenant id answers as not found.
+/// is protected and a cross-tenant id answers as not found. When the owner
+/// removes a package from the owner's tenant, every other tenant's copy goes
+/// too, with its storage and logs. Run it inside a transaction so the tenants
+/// change together.
 pub fn extension_remove_community(
     conn: &Connection,
     scope: Scope,
     extension_id: &str,
 ) -> AppResult<()> {
-    crate::db::extensions::remove_community(conn, scope.tenant_id, extension_id)
+    let shared = is_owner_tenant(conn, scope)?;
+    crate::db::extensions::remove_community(conn, scope.tenant_id, extension_id)?;
+    if shared {
+        crate::db::extensions::unshare_community(conn, scope.tenant_id, extension_id)?;
+    }
+    Ok(())
 }
 
 pub fn extension_storage_get(
@@ -2333,6 +2423,96 @@ mod tests {
             Ok(())
         })
         .expect("extension tenancy");
+    }
+
+    #[test]
+    fn owner_packs_backfill_once_and_keep_member_flags() {
+        let db = Db::open_in_memory().expect("db");
+        let alice = claim(&db, "alice");
+        let bob = claim(&db, "bob");
+        let id = "app.marquee.owner-pack";
+        // A row the owner installed before sharing existed.
+        seed_extension_row(&db, alice.tenant_id, id, "Owner Pack", "code-v1", "{}");
+        db.with_conn(|conn| {
+            assert!(extension_get(conn, bob, id)?.is_none());
+            assert_eq!(share_owner_packs(conn, None)?, 1);
+            let copy = extension_get(conn, bob, id)?.expect("backfilled copy");
+            assert!(!copy.enabled, "a backfilled copy starts disabled");
+            assert_eq!(copy.code, b"code-v1".to_vec());
+            assert!(owner_managed_ids(conn, bob)?.contains(id));
+            assert!(owner_managed_ids(conn, alice)?.is_empty());
+
+            // A second startup changes nothing and keeps the member's flag.
+            extension_set_enabled(conn, bob, id, true)?;
+            assert_eq!(share_owner_packs(conn, None)?, 0);
+            assert!(extension_get(conn, bob, id)?.expect("copy").enabled);
+
+            // The maintenance tenant is never a share target.
+            assert!(crate::db::extensions::get(conn, MAINTENANCE_TENANT_ID, id)?.is_none());
+            Ok(())
+        })
+        .expect("backfill");
+    }
+
+    #[test]
+    fn a_member_scope_never_shares_or_unshares() {
+        let db = Db::open_in_memory().expect("db");
+        let alice = claim(&db, "alice");
+        let bob = claim(&db, "bob");
+        let owner_id = "app.marquee.owner-pack";
+        let member_id = "app.marquee.member-pack";
+        seed_extension_row(&db, alice.tenant_id, owner_id, "Owner Pack", "code", "{}");
+        seed_extension_row(&db, bob.tenant_id, member_id, "Member Pack", "code", "{}");
+        db.with_conn(|conn| {
+            share_owner_packs(conn, None)?;
+            // A member row is never copied to the owner or anyone else.
+            assert_eq!(extension_share_from_owner(conn, bob, member_id)?, 0);
+            assert!(extension_get(conn, alice, member_id)?.is_none());
+            assert!(owner_managed_ids(conn, bob)?.contains(owner_id));
+            assert!(!owner_managed_ids(conn, bob)?.contains(member_id));
+
+            // A member scope that reached the remove path deletes only its own
+            // copy; the owner's row stays.
+            extension_remove_community(conn, bob, owner_id)?;
+            assert!(extension_get(conn, bob, owner_id)?.is_none());
+            assert!(extension_get(conn, alice, owner_id)?.is_some());
+            Ok(())
+        })
+        .expect("member scope");
+    }
+
+    #[test]
+    fn shared_packs_need_exactly_one_owner_tenant() {
+        let db = Db::open_in_memory().expect("db");
+        db.with_conn(|conn| {
+            assert_eq!(owner_tenant_id(conn)?, None);
+            assert_eq!(share_owner_packs(conn, None)?, 0);
+            Ok(())
+        })
+        .expect("no owner");
+        let alice = claim(&db, "alice");
+        let bob = claim(&db, "bob");
+        seed_extension_row(
+            &db,
+            alice.tenant_id,
+            "app.marquee.pack",
+            "Pack",
+            "code",
+            "{}",
+        );
+        db.with_conn(|conn| {
+            assert_eq!(owner_tenant_id(conn)?, Some(alice.tenant_id));
+            // A second membership makes the owner ambiguous, so nothing is shared.
+            conn.execute(
+                "INSERT INTO tenant_members (tenant_id, user_id, created_at) VALUES (?1, ?2, 0)",
+                rusqlite::params![bob.tenant_id, alice.user_id],
+            )?;
+            assert_eq!(owner_tenant_id(conn)?, None);
+            assert_eq!(share_owner_packs(conn, None)?, 0);
+            assert!(extension_get(conn, bob, "app.marquee.pack")?.is_none());
+            Ok(())
+        })
+        .expect("ambiguous owner");
     }
 
     #[test]

@@ -6,6 +6,7 @@ use reqwest::{Client, StatusCode, Url};
 use serde_json::Value;
 
 use crate::error::{AppError, AppResult};
+use crate::profiling;
 use crate::security::keyring::{Credential, KeyKind};
 
 pub const TMDB_BASE_URL: &str = "https://api.themoviedb.org/3/";
@@ -108,7 +109,15 @@ impl TmdbClient {
             return Err(AppError::no_tmdb_key());
         }
 
+        let waited = profiling::timer();
         self.rate.acquire().await;
+        if let Some(waited) = waited {
+            profiling::observe(
+                &profiling::registry::UPSTREAM_RATE_WAIT,
+                &[("service", "tmdb")],
+                waited.elapsed().as_secs_f64(),
+            );
+        }
 
         let credential = self.credential.read().ok().and_then(|guard| guard.clone());
         let url = build_url(&self.base_url, path, params, credential.as_ref())?;
@@ -121,7 +130,16 @@ impl TmdbClient {
             request = request.bearer_auth(token);
         }
 
-        let response = request.send().await.map_err(network_error)?;
+        let started = profiling::timer();
+        let response = request.send().await;
+        if let Some(started) = started {
+            let outcome = match &response {
+                Ok(response) => profiling::status_outcome(response.status().as_u16()),
+                Err(_) => "network_error",
+            };
+            profiling::observe_upstream("tmdb", outcome, started);
+        }
+        let response = response.map_err(network_error)?;
         let status = response.status();
         let etag = response
             .headers()

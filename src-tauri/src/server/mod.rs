@@ -11,6 +11,7 @@ pub mod stremio;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Instant;
 
 use axum::body::Body;
 use axum::extract::{Extension, Path as AxumPath, Request, State};
@@ -23,9 +24,11 @@ use crate::db::scoped;
 use crate::error::{AppError, ErrorCode};
 use crate::ext::aether::MAX_PACK_BYTES;
 use crate::ext::package::MAX_ARCHIVE_BYTES;
+use crate::profiling::{self, Profiler};
 use crate::state::AppState;
 use dispatch::InvokeRequest;
 use front_proxy::{require_front_proxy, FrontProxyConfig, RemoteUser};
+use tracing::Instrument;
 
 /// A JSON command body is small. The bounded upload route is the only place a
 /// large package body is accepted, so the invoke limit stays modest while the
@@ -68,8 +71,22 @@ pub struct ServerState {
 }
 
 pub fn router(state: ServerState, front_proxy: FrontProxyConfig) -> Router {
-    let protected = Router::new()
+    router_with_profiling(state, front_proxy, None)
+}
+
+/// The router with an optional profiler. Without one the request path is the
+/// same as before profiling existed: no extra layer, and `/api/metrics`
+/// answers not found. With one, the profiling layer sits inside the front
+/// proxy check, so only authenticated requests are timed and only the owner
+/// can read the metrics.
+pub fn router_with_profiling(
+    state: ServerState,
+    front_proxy: FrontProxyConfig,
+    profiler: Option<Arc<Profiler>>,
+) -> Router {
+    let mut protected = Router::new()
         .route("/api/invoke", post(invoke_handler))
+        .route("/api/metrics", get(metrics_handler))
         .route(
             "/api/extensions/upload/{kind}",
             post(extension_upload_handler),
@@ -93,11 +110,17 @@ pub fn router(state: ServerState, front_proxy: FrontProxyConfig) -> Router {
             "/extension-stream/{entry_id}",
             any(extension_stream_handler),
         )
-        .fallback(any(static_handler))
-        .layer(axum::middleware::from_fn_with_state(
-            front_proxy,
-            require_front_proxy,
+        .fallback(any(static_handler));
+    if let Some(profiler) = profiler {
+        protected = protected.layer(axum::middleware::from_fn_with_state(
+            profiler,
+            profiling::http::track,
         ));
+    }
+    let protected = protected.layer(axum::middleware::from_fn_with_state(
+        front_proxy,
+        require_front_proxy,
+    ));
     // The loopback input route is intentionally outside the front proxy
     // middleware: mpv cannot send Remote-User proof. It fails closed unless the
     // peer is loopback and the per-session token matches.
@@ -138,6 +161,7 @@ pub(super) fn error_response(error: AppError) -> Response {
 async fn invoke_handler(
     State(state): State<Arc<ServerState>>,
     Extension(subject): Extension<RemoteUser>,
+    profiler: Option<Extension<Arc<Profiler>>>,
     request: Request,
 ) -> Response {
     let bytes = match axum::body::to_bytes(request.into_body(), INVOKE_BODY_LIMIT).await {
@@ -159,8 +183,62 @@ async fn invoke_handler(
     if parsed.command.trim().is_empty() {
         return error_response(AppError::validation("A command name is required."));
     }
-    match dispatch::dispatch(&state.app, &subject.0, parsed).await {
+    let Some(Extension(profiler)) = profiler else {
+        return match dispatch::dispatch(&state.app, &subject.0, parsed).await {
+            Ok(value) => Json(value).into_response(),
+            Err(error) => error_response(error),
+        };
+    };
+    let command = parsed.command.clone();
+    let started = Instant::now();
+    let result = dispatch::dispatch(&state.app, &subject.0, parsed)
+        .instrument(tracing::debug_span!("invoke", command = %command))
+        .await;
+    let outcome = match &result {
+        Ok(_) => "ok",
+        Err(error) => error.code.as_str(),
+    };
+    // An unknown name answers NOT_IMPLEMENTED. Folding those into one label
+    // keeps a caller from filling the series cap with made-up commands.
+    let label = if matches!(&result, Err(error) if error.code == ErrorCode::NotImplemented) {
+        "unknown"
+    } else {
+        command.as_str()
+    };
+    profiler.registry.observe(
+        &profiling::registry::INVOKE_DURATION,
+        &[("command", label), ("outcome", outcome)],
+        started.elapsed().as_secs_f64(),
+    );
+    match result {
         Ok(value) => Json(value).into_response(),
+        Err(error) => error_response(error),
+    }
+}
+
+/// Owner-only Prometheus text. It answers not found when profiling is off,
+/// for an unknown subject and for anyone but the owner, so the route reveals
+/// nothing to a member. The owner comes from users.role, never a header.
+async fn metrics_handler(
+    State(state): State<Arc<ServerState>>,
+    Extension(subject): Extension<RemoteUser>,
+    profiler: Option<Extension<Arc<Profiler>>>,
+) -> Response {
+    let Some(Extension(profiler)) = profiler else {
+        return error_response(AppError::not_found("That file was not found."));
+    };
+    let subject = subject.0;
+    let owner = state
+        .app
+        .db
+        .run(move |conn| match scoped::resolve(conn, &subject)? {
+            Some(scope) => scoped::user_is_owner(conn, scope),
+            None => Ok(false),
+        })
+        .await;
+    match owner {
+        Ok(true) => profiling::http::metrics_response(&profiler),
+        Ok(false) => error_response(AppError::not_found("That file was not found.")),
         Err(error) => error_response(error),
     }
 }
@@ -378,6 +456,7 @@ fn mime_for(path: &Path) -> &'static str {
         "js" | "mjs" => "text/javascript; charset=utf-8",
         "css" => "text/css; charset=utf-8",
         "json" => "application/json",
+        "webmanifest" => "application/manifest+json",
         "txt" | "md" => "text/plain; charset=utf-8",
         "svg" => "image/svg+xml",
         "png" => "image/png",
@@ -903,6 +982,63 @@ mod tests {
             .await
             .expect("response");
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn pwa_manifest_and_icons_are_served_with_their_types_behind_the_proxy_only() {
+        let server = build_test_server("pwa-assets");
+        let dist = server.root.join("dist");
+        std::fs::create_dir_all(dist.join("icons")).expect("icons dir");
+        std::fs::write(dist.join("manifest.webmanifest"), r#"{"name":"Marquee"}"#)
+            .expect("manifest");
+        std::fs::write(dist.join("icons/icon-192.png"), b"\x89PNG\r\n\x1a\n").expect("png");
+        std::fs::write(dist.join("favicon.svg"), "<svg/>").expect("svg");
+        std::fs::write(dist.join("favicon.ico"), [0u8, 0, 1, 0]).expect("ico");
+        let cases = [
+            ("/manifest.webmanifest", "application/manifest+json"),
+            ("/icons/icon-192.png", "image/png"),
+            ("/favicon.svg", "image/svg+xml"),
+            ("/favicon.ico", "image/x-icon"),
+        ];
+        for (path, content_type) in cases {
+            let response = server
+                .router
+                .clone()
+                .oneshot(authed(HttpRequest::builder().uri(path)))
+                .await
+                .expect("response");
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+            assert_eq!(
+                response.headers().get(header::CONTENT_TYPE).expect("type"),
+                content_type,
+                "{path}"
+            );
+
+            let anonymous = HttpRequest::builder()
+                .uri(path)
+                .body(TestBody::empty())
+                .expect("request");
+            let response = server
+                .router
+                .clone()
+                .oneshot(anonymous)
+                .await
+                .expect("response");
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{path}");
+
+            let user_without_proof = HttpRequest::builder()
+                .uri(path)
+                .header(front_proxy::REMOTE_USER_HEADER, "alice")
+                .body(TestBody::empty())
+                .expect("request");
+            let response = server
+                .router
+                .clone()
+                .oneshot(user_without_proof)
+                .await
+                .expect("response");
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{path}");
+        }
     }
 
     #[tokio::test]
@@ -4165,6 +4301,279 @@ mod tests {
             .any(|item| item["id"] == serde_json::json!("test.owner.pack")));
     }
 
+    async fn owner_install(server: &TestServer, package: &[u8]) -> serde_json::Value {
+        let (status, inspection) =
+            invoke_json(server, "alice", &extension_inspect_payload(package)).await;
+        assert_eq!(status, StatusCode::OK, "unexpected body: {inspection}");
+        let token = inspection["token"].as_str().expect("token").to_string();
+        let (status, installed) =
+            invoke_json(server, "alice", &extension_install_payload(&token, true)).await;
+        assert_eq!(status, StatusCode::OK, "unexpected body: {installed}");
+        installed
+    }
+
+    async fn listed(server: &TestServer, subject: &str, id: &str) -> Option<serde_json::Value> {
+        let (status, list) =
+            invoke_json(server, subject, r#"{"command":"extension_list","args":{}}"#).await;
+        assert_eq!(status, StatusCode::OK, "unexpected body: {list}");
+        list.as_array()
+            .expect("list")
+            .iter()
+            .find(|item| item["id"] == serde_json::json!(id))
+            .cloned()
+    }
+
+    fn rows_for(server: &TestServer, table: &str, id: &str) -> Vec<i64> {
+        let column = if table == "extensions" {
+            "id"
+        } else {
+            "extension_id"
+        };
+        server
+            .app
+            .db
+            .with_conn(|conn| {
+                let mut statement = conn.prepare(&format!(
+                    "SELECT DISTINCT tenant_id FROM {table} WHERE {column} = ?1 ORDER BY tenant_id"
+                ))?;
+                let tenants = statement
+                    .query_map([id], |row| row.get(0))?
+                    .collect::<Result<Vec<i64>, _>>()?;
+                Ok::<_, AppError>(tenants)
+            })
+            .expect("tenant rows")
+    }
+
+    #[tokio::test]
+    async fn owner_pack_reaches_every_tenant_and_keeps_member_state_private() {
+        let server = build_test_server("extension-instance-wide");
+        let alice = claim_tenant(&server, "alice");
+        let bob = claim_tenant(&server, "bob");
+        let id = "test.shared.pack";
+        let v1 = management_package(id, "Shared Pack", "1.0.0", "globalThis.marquee = {};");
+        let installed = owner_install(&server, &v1).await;
+        assert_eq!(installed["enabled"], serde_json::json!(true));
+
+        // The member gets the same code, disabled until they enable it.
+        let bob_row = listed(&server, "bob", id).await.expect("member copy");
+        assert_eq!(bob_row["enabled"], serde_json::json!(false));
+        assert_eq!(bob_row["trust"], serde_json::json!("community"));
+        assert_eq!(bob_row["ownerManaged"], serde_json::json!(true));
+        assert_eq!(bob_row["codeSha256"], installed["codeSha256"]);
+        let alice_row = listed(&server, "alice", id).await.expect("owner row");
+        assert!(alice_row.get("ownerManaged").is_none());
+        for forbidden in ["code", "manifestJson"] {
+            assert!(bob_row.get(forbidden).is_none(), "{forbidden} on the wire");
+        }
+
+        // Each tenant toggles its own copy.
+        let enable = serde_json::json!({
+            "command": "extension_toggle",
+            "args": { "extensionId": id, "enabled": true }
+        })
+        .to_string();
+        let (status, toggled) = invoke_json(&server, "bob", &enable).await;
+        assert_eq!(status, StatusCode::OK, "unexpected body: {toggled}");
+        assert_eq!(toggled["enabled"], serde_json::json!(true));
+        assert_eq!(toggled["ownerManaged"], serde_json::json!(true));
+        let disable = enable.replace("true", "false");
+        let (status, _) = invoke_json(&server, "alice", &disable).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            listed(&server, "bob", id).await.expect("bob")["enabled"],
+            serde_json::json!(true),
+            "the owner disabling their copy must not disable the member's"
+        );
+
+        // Storage and logs written in one tenant stay in that tenant.
+        server
+            .app
+            .db
+            .with_conn(|conn| {
+                let alice_scope = crate::db::scoped::resolve(conn, "alice")?.expect("alice");
+                let bob_scope = crate::db::scoped::resolve(conn, "bob")?.expect("bob");
+                crate::db::scoped::extension_storage_set(
+                    conn,
+                    alice_scope,
+                    id,
+                    "cursor",
+                    "alice-value",
+                    128,
+                )?;
+                crate::db::scoped::extension_storage_set(
+                    conn,
+                    bob_scope,
+                    id,
+                    "cursor",
+                    "bob-value",
+                    128,
+                )?;
+                crate::db::scoped::extension_insert_log(
+                    conn,
+                    bob_scope,
+                    id,
+                    "info",
+                    "bob private line",
+                )?;
+                Ok(())
+            })
+            .expect("tenant state");
+        let logs_payload = serde_json::json!({
+            "command": "extension_logs",
+            "args": { "extensionId": id }
+        })
+        .to_string();
+        let (status, alice_logs) = invoke_json(&server, "alice", &logs_payload).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!alice_logs.to_string().contains("bob private line"));
+
+        // An update changes the code everywhere and keeps each tenant's state.
+        let v2 = management_package(
+            id,
+            "Shared Pack",
+            "1.1.0",
+            "globalThis.marquee = { catalog: {} };",
+        );
+        let updated = owner_install(&server, &v2).await;
+        assert_eq!(updated["version"], serde_json::json!("1.1.0"));
+        assert_eq!(updated["enabled"], serde_json::json!(false));
+        let bob_row = listed(&server, "bob", id).await.expect("member copy");
+        assert_eq!(bob_row["version"], serde_json::json!("1.1.0"));
+        assert_eq!(bob_row["codeSha256"], updated["codeSha256"]);
+        assert_ne!(bob_row["codeSha256"], installed["codeSha256"]);
+        assert_eq!(bob_row["enabled"], serde_json::json!(true));
+        let (status, bob_logs) = invoke_json(&server, "bob", &logs_payload).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(bob_logs.to_string().contains("bob private line"));
+        server
+            .app
+            .db
+            .with_conn(|conn| {
+                let alice_scope = crate::db::scoped::resolve(conn, "alice")?.expect("alice");
+                let bob_scope = crate::db::scoped::resolve(conn, "bob")?.expect("bob");
+                assert_eq!(
+                    crate::db::scoped::extension_storage_get(conn, alice_scope, id, "cursor")?
+                        .as_deref(),
+                    Some("alice-value")
+                );
+                assert_eq!(
+                    crate::db::scoped::extension_storage_get(conn, bob_scope, id, "cursor")?
+                        .as_deref(),
+                    Some("bob-value")
+                );
+                Ok(())
+            })
+            .expect("storage kept");
+
+        // A member who joins later gets the current code, disabled.
+        let carol = claim_tenant(&server, "carol");
+        let carol_row = listed(&server, "carol", id)
+            .await
+            .expect("late member copy");
+        assert_eq!(carol_row["enabled"], serde_json::json!(false));
+        assert_eq!(carol_row["version"], serde_json::json!("1.1.0"));
+        assert_eq!(carol_row["ownerManaged"], serde_json::json!(true));
+        assert_eq!(rows_for(&server, "extensions", id), vec![alice, bob, carol]);
+        assert_eq!(rows_for(&server, "extension_logs", id), vec![bob]);
+
+        // The owner's remove takes every copy, with its storage and logs.
+        let remove = serde_json::json!({
+            "command": "extension_remove",
+            "args": { "extensionId": id }
+        })
+        .to_string();
+        let (status, value) = invoke_json(&server, "alice", &remove).await;
+        assert_eq!(status, StatusCode::OK, "unexpected body: {value}");
+        for subject in ["alice", "bob", "carol"] {
+            assert!(listed(&server, subject, id).await.is_none(), "{subject}");
+        }
+        for table in ["extensions", "extension_storage", "extension_logs"] {
+            assert!(
+                rows_for(&server, table, id).is_empty(),
+                "{table} kept a row"
+            );
+        }
+        // Built-ins are untouched by the shared paths.
+        for subject in ["alice", "bob", "carol"] {
+            assert!(
+                listed(&server, subject, crate::ext::builtin::PUBLIC_DOMAIN_ID)
+                    .await
+                    .is_some()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn members_cannot_install_or_remove_shared_packs_with_a_smuggled_role() {
+        let server = build_test_server("extension-instance-wide-member");
+        let _alice = claim_tenant(&server, "alice");
+        let _bob = claim_tenant(&server, "bob");
+        let id = "test.shared.denied";
+        let package = management_package(id, "Shared Denied", "1.0.0", "globalThis.marquee = {};");
+        owner_install(&server, &package).await;
+
+        // The member's own upload cannot be installed, with or without a
+        // smuggled role or tenant in the body or headers.
+        let other = management_package(
+            "test.member.own",
+            "Member Own",
+            "1.0.0",
+            "globalThis.marquee = {};",
+        );
+        let (status, inspection) =
+            invoke_json(&server, "bob", &extension_inspect_payload(&other)).await;
+        assert_eq!(status, StatusCode::OK, "unexpected body: {inspection}");
+        let token = inspection["token"].as_str().expect("token").to_string();
+        let smuggled_install = serde_json::json!({
+            "command": "extension_install",
+            "args": { "token": token, "consent": true, "role": "owner", "tenantId": 2 }
+        })
+        .to_string();
+        let (status, value) = invoke_json(&server, "bob", &smuggled_install).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "unexpected body: {value}");
+        let request = HttpRequest::builder()
+            .method(Method::POST)
+            .uri("/api/invoke")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(front_proxy::PROOF_HEADER, TEST_PROOF)
+            .header(front_proxy::REMOTE_USER_HEADER, "bob")
+            .header("x-marquee-role", "owner")
+            .header("x-marquee-tenant", "2")
+            .body(TestBody::from(extension_install_payload(&token, true)))
+            .expect("request");
+        let response = server
+            .router
+            .clone()
+            .oneshot(request)
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let value: serde_json::Value =
+            serde_json::from_str(&body_text(response).await).expect("json");
+        assert_eq!(value["code"], serde_json::json!("EXT_DENIED"));
+        assert!(rows_for(&server, "extensions", "test.member.own").is_empty());
+
+        // The member cannot remove the shared pack from anyone.
+        let remove = serde_json::json!({
+            "command": "extension_remove",
+            "args": { "extensionId": id }
+        })
+        .to_string();
+        let (status, value) = invoke_json(&server, "bob", &remove).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "unexpected body: {value}");
+        assert_eq!(value["code"], serde_json::json!("EXT_DENIED"));
+        let smuggled_remove = serde_json::json!({
+            "command": "extension_remove",
+            "args": { "extensionId": id, "role": "owner", "tenantId": 2 }
+        })
+        .to_string();
+        let (status, value) = invoke_json(&server, "bob", &smuggled_remove).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "unexpected body: {value}");
+        assert_eq!(rows_for(&server, "extensions", id).len(), 2);
+        let bob_row = listed(&server, "bob", id).await.expect("still shared");
+        assert_eq!(bob_row["ownerManaged"], serde_json::json!(true));
+    }
+
     #[tokio::test]
     async fn pending_token_from_one_subject_is_refused_for_another() {
         let server = build_test_server("extension-pending-subject");
@@ -4454,14 +4863,22 @@ mod tests {
             .expect("capabilities")
             .contains(&serde_json::json!("pstream")));
 
-        // Another tenant cannot see it, and a cross-tenant log read is not found.
+        // The owner's import reaches the member as their own disabled copy,
+        // marked as owner managed. The owner's row carries no such mark.
+        assert!(row.get("ownerManaged").is_none());
         let (status, bob_list) = invoke_json(&server, "bob", read).await;
         assert_eq!(status, StatusCode::OK);
-        assert!(!bob_list
+        let bob_row = bob_list
             .as_array()
             .expect("list")
             .iter()
-            .any(|item| item["id"] == serde_json::json!(AETHER_IMPORT_ID)));
+            .find(|item| item["id"] == serde_json::json!(AETHER_IMPORT_ID))
+            .expect("member copy")
+            .clone();
+        assert_eq!(bob_row["enabled"], serde_json::json!(false));
+        assert_eq!(bob_row["trust"], serde_json::json!("community"));
+        assert_eq!(bob_row["ownerManaged"], serde_json::json!(true));
+        assert_eq!(bob_row["codeSha256"], row["codeSha256"]);
         let logs_payload = serde_json::json!({
             "command": "extension_logs",
             "args": { "extensionId": AETHER_IMPORT_ID }
@@ -4476,11 +4893,12 @@ mod tests {
             .any(|entry| entry["message"]
                 .as_str()
                 .is_some_and(|message| message.contains("disabled by default"))));
-        let (status, value) = invoke_json(&server, "bob", &logs_payload).await;
-        assert_eq!(status, StatusCode::NOT_FOUND, "unexpected body: {value}");
-        assert_eq!(value["code"], serde_json::json!("NOT_FOUND"));
+        // The member's log view is their own and holds none of the owner's lines.
+        let (status, bob_logs) = invoke_json(&server, "bob", &logs_payload).await;
+        assert_eq!(status, StatusCode::OK, "unexpected body: {bob_logs}");
+        assert_eq!(bob_logs, serde_json::json!([]));
 
-        // Rows and logs bind the owner tenant only.
+        // Rows reach both tenants; logs bind the owner tenant only.
         let (row_tenants, log_tenants) = server
             .app
             .db
@@ -4500,7 +4918,7 @@ mod tests {
                 Ok::<_, AppError>((row_tenants, log_tenants))
             })
             .expect("tenant rows");
-        assert_eq!(row_tenants, vec![alice]);
+        assert_eq!(row_tenants, vec![alice, bob]);
         assert_eq!(log_tenants, vec![alice]);
         assert_ne!(alice, bob);
     }
@@ -5197,5 +5615,187 @@ mod tests {
         let (status, value) = invoke_json(&server, "alice", &wrong).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "unexpected body: {value}");
         assert_eq!(value["code"], serde_json::json!("VALIDATION"));
+    }
+
+    fn profiled(server: &mut TestServer, server_timing: bool) -> Arc<Profiler> {
+        let profiler = Arc::new(Profiler::new(crate::profiling::ProfilingConfig {
+            server_timing,
+            resource_log: None,
+            metrics_bind: None,
+        }));
+        server.router = router_with_profiling(
+            ServerState {
+                app: Arc::clone(&server.app),
+                dist_dir: server.root.join("dist"),
+            },
+            FrontProxyConfig::from_secret(Some(TEST_PROOF.to_string())),
+            Some(Arc::clone(&profiler)),
+        );
+        profiler
+    }
+
+    async fn metrics_as(server: &TestServer, subject: &str) -> (StatusCode, String) {
+        let response = server
+            .router
+            .clone()
+            .oneshot(authed_as(
+                subject,
+                HttpRequest::builder().uri("/api/metrics"),
+            ))
+            .await
+            .expect("response");
+        let status = response.status();
+        (status, body_text(response).await)
+    }
+
+    const SETTINGS_GET: &str = r#"{"command":"settings_get","args":{}}"#;
+
+    #[tokio::test]
+    async fn metrics_route_is_not_found_when_profiling_is_off() {
+        let server = build_test_server("metrics-off");
+        let (status, _) = invoke_json(&server, "alice", SETTINGS_GET).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, body) = metrics_as(&server, "alice").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(!body.contains("marquee_"), "unexpected body: {body}");
+    }
+
+    #[tokio::test]
+    async fn metrics_route_answers_only_the_owner() {
+        let mut server = build_test_server("metrics-owner");
+        profiled(&mut server, false);
+        let (status, _) = invoke_json(&server, "alice", SETTINGS_GET).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = invoke_json(&server, "bob", SETTINGS_GET).await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (status, _) = metrics_as(&server, "bob").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, _) = metrics_as(&server, "carol").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let carol_exists = server
+            .app
+            .db
+            .with_conn(|conn| crate::db::scoped::resolve(conn, "carol"))
+            .expect("resolve");
+        assert!(
+            carol_exists.is_none(),
+            "a metrics read must not claim a user"
+        );
+
+        let response = server
+            .router
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .uri("/api/metrics")
+                    .header(front_proxy::REMOTE_USER_HEADER, "alice")
+                    .body(TestBody::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+        let (status, body) = metrics_as(&server, "alice").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains(
+            "marquee_http_request_duration_seconds_count{route=\"/api/invoke\",method=\"POST\",status=\"2xx\"} 2"
+        ));
+        assert!(body.contains(
+            "marquee_invoke_duration_seconds_count{command=\"settings_get\",outcome=\"ok\"} 2"
+        ));
+        assert!(body.contains("route=\"/api/metrics\""));
+        assert!(!body.contains("alice") && !body.contains("bob") && !body.contains("carol"));
+    }
+
+    #[tokio::test]
+    async fn profiling_labels_static_files_and_counts_their_bytes() {
+        let mut server = build_test_server("metrics-static");
+        profiled(&mut server, false);
+        let (status, _) = invoke_json(&server, "alice", SETTINGS_GET).await;
+        assert_eq!(status, StatusCode::OK);
+        let response = server
+            .router
+            .clone()
+            .oneshot(authed(HttpRequest::builder().uri("/assets/app.js")))
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response
+                .headers()
+                .get(header::CONTENT_LENGTH)
+                .expect("length"),
+            "15"
+        );
+        assert_eq!(body_text(response).await, "console.log(1);");
+        let (_, body) = metrics_as(&server, "alice").await;
+        assert!(
+            body.contains("marquee_http_response_bytes_total{route=\"static\"} 15\n"),
+            "unexpected metrics: {body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn unknown_commands_fold_into_one_label() {
+        let mut server = build_test_server("metrics-unknown");
+        profiled(&mut server, false);
+        for name in ["made_up_one", "made_up_two"] {
+            let payload = format!(r#"{{"command":"{name}","args":{{}}}}"#);
+            let (status, _) = invoke_json(&server, "alice", &payload).await;
+            assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
+        }
+        let (_, body) = metrics_as(&server, "alice").await;
+        assert!(body.contains(
+            "marquee_invoke_duration_seconds_count{command=\"unknown\",outcome=\"NOT_IMPLEMENTED\"} 2"
+        ));
+        assert!(!body.contains("made_up"));
+    }
+
+    #[tokio::test]
+    async fn server_timing_is_sent_only_when_asked_for() {
+        let mut server = build_test_server("metrics-timing");
+        let plain = server
+            .router
+            .clone()
+            .oneshot(invoke_request(SETTINGS_GET))
+            .await
+            .expect("response");
+        assert!(plain
+            .headers()
+            .get(profiling::http::SERVER_TIMING_HEADER)
+            .is_none());
+
+        profiled(&mut server, false);
+        let metrics_only = server
+            .router
+            .clone()
+            .oneshot(invoke_request(SETTINGS_GET))
+            .await
+            .expect("response");
+        assert!(metrics_only
+            .headers()
+            .get(profiling::http::SERVER_TIMING_HEADER)
+            .is_none());
+
+        // Database timings come from the process-wide recorder, as in the
+        // server binary. Installing it here only adds recording to other tests.
+        crate::profiling::install(profiled(&mut server, true));
+        let timed = server
+            .router
+            .clone()
+            .oneshot(invoke_request(SETTINGS_GET))
+            .await
+            .expect("response");
+        let value = timed
+            .headers()
+            .get(profiling::http::SERVER_TIMING_HEADER)
+            .expect("server timing")
+            .to_str()
+            .expect("text")
+            .to_string();
+        assert!(value.starts_with("db;dur="), "unexpected header: {value}");
+        assert!(value.contains("total;dur="), "unexpected header: {value}");
     }
 }

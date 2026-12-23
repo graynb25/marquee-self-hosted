@@ -16,6 +16,7 @@ use crate::error::{AppError, AppResult};
 use crate::ext::manifest::{ExtensionOp, Manifest};
 use crate::ext::net::{is_private_host, public_https_url, HostRule};
 use crate::ext::package::{ExtPackage, MAX_CODE_BYTES};
+use crate::profiling;
 
 pub const TIMEOUT_SECS: u64 = 8;
 pub const RESOLVE_TIMEOUT_SECS: u64 = 15;
@@ -88,6 +89,7 @@ struct HostContext {
     logger: Arc<dyn ExtLogger>,
     fetch_timeout: Duration,
     deadline: Instant,
+    extension_id: String,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -151,6 +153,7 @@ pub fn run(
         logger,
         fetch_timeout: Duration::from_secs(MAX_FETCH_TIMEOUT_SECS),
         deadline,
+        extension_id: package.manifest.id.clone(),
     });
 
     let runtime = Runtime::new()
@@ -192,13 +195,78 @@ pub fn run(
         Ok(envelope.get("value").cloned().unwrap_or(Value::Null))
     });
 
-    if result.is_err() && Instant::now() >= deadline {
-        return Err(AppError::extension_timeout(limits.timeout.as_secs()));
+    let result = if result.is_err() && Instant::now() >= deadline {
+        Err(AppError::extension_timeout(limits.timeout.as_secs()))
+    } else {
+        result
+    };
+    if profiling::active().is_some() {
+        record_run(&package.manifest.id, op, &result, started, &runtime);
     }
     result.map(|value| HostOutput {
         value,
         duration_ms: started.elapsed().as_millis() as u64,
     })
+}
+
+/// Profiling only. The heap figure is what QuickJS still holds when the op
+/// returns, read before the runtime is dropped. It is not a peak.
+fn record_run(
+    extension_id: &str,
+    op: ExtensionOp,
+    result: &AppResult<Value>,
+    started: Instant,
+    runtime: &Runtime,
+) {
+    let outcome = match result {
+        Ok(_) => "ok",
+        Err(error) => error.code.as_str(),
+    };
+    profiling::observe(
+        &profiling::registry::EXTENSION_RUN,
+        &[
+            ("extension", extension_id),
+            ("op", op.as_str()),
+            ("outcome", outcome),
+        ],
+        started.elapsed().as_secs_f64(),
+    );
+    let heap = runtime.memory_usage().malloc_size.max(0) as f64;
+    profiling::observe(
+        &profiling::registry::EXTENSION_HEAP,
+        &[("extension", extension_id), ("op", op.as_str())],
+        heap,
+    );
+}
+
+fn record_fetch(extension_id: &str, result: &Result<Value, BridgeError>, started: Instant) {
+    let outcome = match result {
+        Ok(value) => profiling::status_outcome(
+            value
+                .get("status")
+                .and_then(Value::as_u64)
+                .and_then(|status| u16::try_from(status).ok())
+                .unwrap_or(0),
+        ),
+        Err(error) => error.code,
+    };
+    profiling::observe(
+        &profiling::registry::EXTENSION_FETCH,
+        &[("extension", extension_id), ("outcome", outcome)],
+        started.elapsed().as_secs_f64(),
+    );
+    if let Some(body) = result
+        .as_ref()
+        .ok()
+        .and_then(|value| value.get("body"))
+        .and_then(Value::as_str)
+    {
+        profiling::add(
+            &profiling::registry::EXTENSION_FETCH_BYTES,
+            &[("extension", extension_id)],
+            body.len() as u64,
+        );
+    }
 }
 
 fn health_value(ctx: &Ctx<'_>, manifest: &Manifest) -> AppResult<Value> {
@@ -415,7 +483,12 @@ fn inject_bridge(ctx: &Ctx<'_>, host: Arc<HostContext>) -> AppResult<()> {
 
 impl HostContext {
     fn bridge_fetch(&self, url: &str, options: &str) -> String {
-        match self.fetch(url, options) {
+        let timer = profiling::timer();
+        let result = self.fetch(url, options);
+        if let Some(started) = timer {
+            record_fetch(&self.extension_id, &result, started);
+        }
+        match result {
             Ok(value) => json!({ "ok": true, "value": value }).to_string(),
             Err(error) => error.envelope(),
         }

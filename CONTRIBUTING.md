@@ -47,6 +47,8 @@ never enter the repository.
 - `MARQUEE_DIST_DIR`: built frontend folder. The image sets `/app/dist`.
 - `MARQUEE_SECRET_STORE_PATH`: optional override for the secret store file.
 - `RUST_LOG`: optional Rust log filter.
+- `MARQUEE_PROFILING`: optional, `1` turns on profiling mode. It and its
+  options are described in [Profiling](docs/PROFILING.md).
 
 ## Front proxy
 

@@ -159,6 +159,7 @@ src-tauri/src/
   proxy.rs       media server proxy core
   image_cache.rs artwork fetch, resize, WebP, prune and stats
   media_server_url.rs  media server origin rules
+  profiling/     opt-in metrics registry, middleware and process sampling
   security/      encrypted secret store
   storage_crypto.rs    secret encryption
   error.rs       typed envelope and diagnostics ids
@@ -185,8 +186,11 @@ See [Media proxy routes](docs/MEDIA-PROXY-ROUTES.md),
 
 Extensions run in a fresh QuickJS context per call, with a frozen bridge, a
 host allowlist, deadlines, a memory cap and no ambient operating system access.
-Packages are stored per tenant, and every extension command binds the caller's
-tenant. Aether pack import is owner-only and disabled by default.
+Packages remain per-tenant rows under `(tenant_id, id)`, and every extension
+command binds the caller's tenant. Owner-installed community packs are copied
+from the owner tenant into every tenant: the owner controls install, update
+and remove, and each member enables their own copy. The maintenance tenant is
+excluded. Aether pack import is owner-only and disabled by default.
 
 See [Extension packs](docs/EXTENSION-PACKS.md).
 
@@ -231,4 +235,5 @@ in [CHANGELOG.md](CHANGELOG.md) and the release record is in
 - [Identity and trust](docs/IDENTITY-TRUST.md): the trust boundary.
 - [Per-user scoping](docs/PER-USER-SCOPING.md): the tenant base.
 - [Container packaging](docs/CONTAINER-PACKAGING.md): image, volume and proxy.
+- [Profiling](docs/PROFILING.md): the opt-in metrics mode for hosts.
 - [Source and release](docs/SOURCE-AND-RELEASE.md): where the source lives.

@@ -1,10 +1,11 @@
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use rusqlite::Connection;
 
 use crate::error::{AppError, AppResult};
+use crate::profiling;
 
 pub mod anime_map;
 pub mod cache;
@@ -68,9 +69,30 @@ impl Db {
         F: FnOnce(&mut Connection) -> AppResult<T> + Send + 'static,
     {
         let db = self.clone();
-        tokio::task::spawn_blocking(move || db.with_conn(operation))
-            .await
-            .map_err(|_| AppError::internal("The local database worker stopped unexpectedly."))?
+        let Some(queued) = profiling::timer() else {
+            return tokio::task::spawn_blocking(move || db.with_conn(operation))
+                .await
+                .map_err(|_| {
+                    AppError::internal("The local database worker stopped unexpectedly.")
+                })?;
+        };
+        let result = tokio::task::spawn_blocking(move || {
+            db.with_conn(|conn| {
+                let wait = queued.elapsed();
+                let started = Instant::now();
+                let result = operation(conn);
+                profiling::observe(&profiling::registry::DB_WAIT, &[], wait.as_secs_f64());
+                profiling::observe(
+                    &profiling::registry::DB_EXEC,
+                    &[],
+                    started.elapsed().as_secs_f64(),
+                );
+                result
+            })
+        })
+        .await;
+        profiling::note(profiling::Phase::Db, queued.elapsed());
+        result.map_err(|_| AppError::internal("The local database worker stopped unexpectedly."))?
     }
 
     /// Synchronous access for setup and tests. Never call this from a command.

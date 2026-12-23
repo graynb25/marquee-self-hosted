@@ -9,6 +9,19 @@ matches `package.json` and `src-tauri/Cargo.toml`.
 
 - CI workflow for the Rust and frontend gates on pushes and pull requests to
   `main` and `staging`.
+- Opt-in profiling mode for hosts, off by default. `MARQUEE_PROFILING=1`
+  records request, command, database, extension, upstream and cache timings
+  in memory and serves them as Prometheus text on the owner-only
+  `/api/metrics` route, with optional Server-Timing headers, a periodic
+  resource log line and a metrics-only listener. See
+  [Profiling](docs/PROFILING.md).
+- Instance-wide owner packs: a community pack the owner installs is copied
+  into every tenant, disabled until each member enables their own copy. The
+  owner controls install, update and remove; storage, logs and the enabled
+  flag stay per tenant and the maintenance tenant is excluded. See
+  [Extension packs](docs/EXTENSION-PACKS.md).
+- Complete favicon, PWA and home-screen icon set for installable web use and
+  home-screen launch.
 
 ### Fixed
 
