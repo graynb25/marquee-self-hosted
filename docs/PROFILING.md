@@ -8,9 +8,9 @@ Sources: `src-tauri/src/profiling/` (configuration, registry, middleware, proces
 
 | Name                              | What it does                                                                                | Default    |
 | --------------------------------- | ------------------------------------------------------------------------------------------- | ---------- |
-| `MARQUEE_PROFILING`               | `1` turns profiling on. `0` or unset keeps it off.                                          | Off.       |
-| `MARQUEE_PROFILING_SERVER_TIMING` | `1` adds a `Server-Timing` header to every authenticated response.                          | Off.       |
-| `MARQUEE_PROFILING_LOG_SECS`      | Seconds between resource log lines. `0` turns the line off. Values under 5 are raised to 5. | `60`.      |
+| `MARQUEE_PROFILING`               | Truthy values `1`, `true`, `on`, `yes` turn profiling on. Falsy values `0`, `false`, `off`, `no` or unset keep it off. Any other value fails startup. | Off.       |
+| `MARQUEE_PROFILING_SERVER_TIMING` | Truthy values `1`, `true`, `on`, `yes` add a `Server-Timing` header to every authenticated response. Falsy values `0`, `false`, `off`, `no` or unset keep it off. Any other value fails startup. | Off.       |
+| `MARQUEE_PROFILING_LOG_SECS`      | Seconds between resource log lines. `0` turns the line off. Values from 1 to 4 are raised to 5. | `60`.      |
 | `MARQUEE_METRICS_BIND_ADDR`       | Address for a separate metrics-only listener.                                               | Not bound. |
 
 The three options need `MARQUEE_PROFILING=1`. Setting one without it, or giving a value that does not parse, stops the server at startup with a configuration error. A host is never left thinking it is measuring when it is not.
@@ -59,7 +59,7 @@ The process figures read `/proc/self`, so they appear on Linux only. CPU time as
 
 Labels are route templates such as `/extension-stream/{entry_id}`, never the filled-in path. They are command names, extension manifest ids, op names, service names, status classes and error codes. They never contain a subject, a tenant id, a URL, a host, a header or a token. Extension stream upstream hosts stay hidden, as they are from the browser.
 
-An extension id is the manifest id, so two tenants that install the same pack share one series. A command name that the server does not know is recorded as `unknown`. Each metric keeps at most 256 label sets, and later new ones fold into one series whose labels read `other`. A caller cannot grow memory by inventing names.
+An extension id is the manifest id, so two tenants that install the same pack share one series. A command name that the server does not know is recorded as `unknown`. Each metric keeps up to 256 distinct label sets, plus one overflow series whose labels read `other`; later new label sets fold into that overflow series. A caller cannot grow memory by inventing names.
 
 ## Reading the metrics
 

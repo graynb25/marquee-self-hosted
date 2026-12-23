@@ -186,8 +186,11 @@ See [Media proxy routes](docs/MEDIA-PROXY-ROUTES.md),
 
 Extensions run in a fresh QuickJS context per call, with a frozen bridge, a
 host allowlist, deadlines, a memory cap and no ambient operating system access.
-Packages are stored per tenant, and every extension command binds the caller's
-tenant. Aether pack import is owner-only and disabled by default.
+Packages remain per-tenant rows under `(tenant_id, id)`, and every extension
+command binds the caller's tenant. Owner-installed community packs are copied
+from the owner tenant into every tenant: the owner controls install, update
+and remove, and each member enables their own copy. The maintenance tenant is
+excluded. Aether pack import is owner-only and disabled by default.
 
 See [Extension packs](docs/EXTENSION-PACKS.md).
 

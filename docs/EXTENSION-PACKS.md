@@ -404,6 +404,13 @@ Cleanup: the server and proxy were stopped, the ports were no longer listening, 
 
 Status as of 2026-12-22. This slice is an outside contribution from Mike Bros. Before it, a community pack reached nobody but the owner: members cannot install, and the owner's install lived only in the owner's tenant. The owner's stated intent is that the owner controls which packs are added and everyone can use them. Moving members into the owner's tenant was rejected, because library, playback state and history are keyed by tenant and everyone would share one watch history.
 
+### Owner approval (2026-12-23)
+
+The owner approved instance-wide owner packs for this small trusted homelab on
+2026-12-23. Updates keep each tenant's enabled flag without a re-consent
+reset, so a member who turned a pack on stays on after the owner updates it.
+The honest limits and residuals recorded above still apply.
+
 ### Design
 
 - Packs stay per tenant under `PRIMARY KEY (tenant_id, id)`, the same shape built-ins use. No new table and no migration were added.
