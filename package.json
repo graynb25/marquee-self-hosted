@@ -8,7 +8,7 @@
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "check": "svelte-check --tsconfig ./tsconfig.json && tsc --noEmit",
-    "test": "node --test tests/media-demo.test.ts tests/tmdb-artwork.test.ts tests/tmdb-key-copy.test.ts",
+    "test": "node --test tests/media-demo.test.ts tests/tmdb-artwork.test.ts tests/tmdb-key-copy.test.ts tests/pwa-icons.test.ts",
     "preview": "vite preview"
   },
   "dependencies": {

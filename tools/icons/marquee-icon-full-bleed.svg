@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+  <defs>
+    <radialGradient id="glow" cx="128" cy="261" r="148" gradientUnits="userSpaceOnUse" gradientTransform="translate(0 261) scale(1 1.142) translate(0 -261)">
+      <stop offset="0" stop-color="#b45309" stop-opacity="0.54"/>
+      <stop offset="1" stop-color="#b45309" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="card" x1="0" y1="62.5" x2="0" y2="193.5" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#fff9ef"/>
+      <stop offset="1" stop-color="#f7efe3"/>
+    </linearGradient>
+  </defs>
+  <rect width="256" height="256" fill="#0c0906"/>
+  <rect width="256" height="256" fill="url(#glow)"/>
+  <rect x="62.5" y="62.5" width="131" height="131" rx="28" fill="url(#card)"/>
+  <path d="M117.75 86.78 L166.52 114.99 A5.5 5.5 0 0 1 166.52 124.51 L117.75 152.72 A5.5 5.5 0 0 1 109.5 147.96 L109.5 91.54 A5.5 5.5 0 0 1 117.75 86.78Z" fill="#0c0906"/>
+  <rect x="82.5" y="175" width="91" height="7.5" rx="3.75" fill="#f5a524"/>
+</svg>

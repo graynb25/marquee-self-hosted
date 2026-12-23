@@ -456,6 +456,7 @@ fn mime_for(path: &Path) -> &'static str {
         "js" | "mjs" => "text/javascript; charset=utf-8",
         "css" => "text/css; charset=utf-8",
         "json" => "application/json",
+        "webmanifest" => "application/manifest+json",
         "txt" | "md" => "text/plain; charset=utf-8",
         "svg" => "image/svg+xml",
         "png" => "image/png",
@@ -981,6 +982,63 @@ mod tests {
             .await
             .expect("response");
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn pwa_manifest_and_icons_are_served_with_their_types_behind_the_proxy_only() {
+        let server = build_test_server("pwa-assets");
+        let dist = server.root.join("dist");
+        std::fs::create_dir_all(dist.join("icons")).expect("icons dir");
+        std::fs::write(dist.join("manifest.webmanifest"), r#"{"name":"Marquee"}"#)
+            .expect("manifest");
+        std::fs::write(dist.join("icons/icon-192.png"), b"\x89PNG\r\n\x1a\n").expect("png");
+        std::fs::write(dist.join("favicon.svg"), "<svg/>").expect("svg");
+        std::fs::write(dist.join("favicon.ico"), [0u8, 0, 1, 0]).expect("ico");
+        let cases = [
+            ("/manifest.webmanifest", "application/manifest+json"),
+            ("/icons/icon-192.png", "image/png"),
+            ("/favicon.svg", "image/svg+xml"),
+            ("/favicon.ico", "image/x-icon"),
+        ];
+        for (path, content_type) in cases {
+            let response = server
+                .router
+                .clone()
+                .oneshot(authed(HttpRequest::builder().uri(path)))
+                .await
+                .expect("response");
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+            assert_eq!(
+                response.headers().get(header::CONTENT_TYPE).expect("type"),
+                content_type,
+                "{path}"
+            );
+
+            let anonymous = HttpRequest::builder()
+                .uri(path)
+                .body(TestBody::empty())
+                .expect("request");
+            let response = server
+                .router
+                .clone()
+                .oneshot(anonymous)
+                .await
+                .expect("response");
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{path}");
+
+            let user_without_proof = HttpRequest::builder()
+                .uri(path)
+                .header(front_proxy::REMOTE_USER_HEADER, "alice")
+                .body(TestBody::empty())
+                .expect("request");
+            let response = server
+                .router
+                .clone()
+                .oneshot(user_without_proof)
+                .await
+                .expect("response");
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{path}");
+        }
     }
 
     #[tokio::test]
