@@ -17,6 +17,15 @@ pub struct RecordedRequest {
     pub body: String,
 }
 
+impl RecordedRequest {
+    /// The token from the documented `Authorization` header, never a legacy one.
+    pub fn jellyfin_token(&self) -> Option<&str> {
+        assert!(!self.headers.contains_key("x-emby-token"));
+        let value = self.headers.get("authorization")?;
+        value.split_once(", Token=\"")?.1.strip_suffix('"')
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum Reply {
     Json(u16, String),

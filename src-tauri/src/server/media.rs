@@ -44,7 +44,9 @@ use crate::domain::{
     MediaServerAddInput, MediaServerBrowseInput, MediaServerHealth, MediaServerSummary,
 };
 use crate::error::{AppError, AppResult};
-use crate::jellyfin::client::{JellyfinClient, PlaybackReport, PlaybackReportEvent};
+use crate::jellyfin::client::{
+    ClientIdentity, JellyfinClient, PlaybackReport, PlaybackReportEvent,
+};
 use crate::jellyfin::service::{
     complete_jellyfin_sign_in, jellyfin_transcode_session_ids, jellyfin_web_url, page_items,
     rewrite_item_image_urls, rewrite_page_image_urls, JellyfinSessionStore, JellyfinSignInContext,
@@ -118,7 +120,7 @@ pub async fn list_summaries(state: &AppState, scope: Scope) -> AppResult<Vec<Med
 }
 
 /// The Jellyfin sign-in store for one tenant. Quick Connect approval and
-/// password sign-in both land here: the token write, the duplicate rule and
+/// password sign-in both land here: the token write, the reconnect rule and
 /// the row insert are all bound to the caller's tenant.
 struct ScopedJellyfinStore {
     db: Db,
@@ -126,10 +128,14 @@ struct ScopedJellyfinStore {
 }
 
 impl JellyfinSessionStore for ScopedJellyfinStore {
-    fn find_server(&self, base_url: &str, user_id: &str) -> AppResult<Option<String>> {
+    fn find_server(&self, base_url: &str, user_id: &str) -> AppResult<Option<MediaServerRecord>> {
         let scope = self.scope;
-        self.db
-            .with_conn(|conn| scoped::find_media_server_id(conn, scope, base_url, user_id))
+        self.db.with_conn(|conn| {
+            match scoped::find_media_server_id(conn, scope, base_url, user_id)? {
+                Some(id) => scoped::media_server(conn, scope, &id),
+                None => Ok(None),
+            }
+        })
     }
 
     fn write_token(&self, server_id: &str, token: &str) -> AppResult<()> {
@@ -145,6 +151,10 @@ impl JellyfinSessionStore for ScopedJellyfinStore {
         self.db
             .with_conn(|conn| scoped::insert_media_server(conn, scope, record))
     }
+}
+
+fn client_identity(state: &AppState, scope: Scope, base_url: &str) -> AppResult<ClientIdentity> {
+    ClientIdentity::derive(state.version, scope.tenant_id, base_url)
 }
 
 fn jellyfin_store(state: &AppState, scope: Scope) -> Arc<dyn JellyfinSessionStore> {
@@ -304,7 +314,10 @@ async fn add_jellyfin(
 
     let normalized =
         crate::jellyfin::url::normalize_server_url(&input.base_url, input.allow_private_network)?;
-    let client = JellyfinClient::new(normalized.url.clone(), state.version)?;
+    let client = JellyfinClient::new(
+        normalized.url.clone(),
+        &client_identity(state, scope, &normalized.display)?,
+    )?;
     let public = client.public_info().await?;
     let session = client.authenticate(username, &input.password).await?;
 
@@ -456,12 +469,17 @@ pub async fn jellyfin_quick_connect_start(
         &input.input.base_url,
         input.input.allow_private_network,
     )?;
-    let client = JellyfinClient::new(normalized.url.clone(), state.version)?;
+    let identity = client_identity(state, scope, &normalized.display)?;
+    let client = JellyfinClient::new(normalized.url.clone(), &identity)?;
     let public = client.public_info().await?;
     let initiate = client.quick_connect_initiate().await?;
-    state
-        .jellyfin
-        .start_quick_connect(&tenant_owner(scope), &normalized, &public, initiate)
+    state.jellyfin.start_quick_connect(
+        &tenant_owner(scope),
+        &normalized,
+        &public,
+        &identity,
+        initiate,
+    )
 }
 
 pub async fn jellyfin_quick_connect_poll(
@@ -473,7 +491,7 @@ pub async fn jellyfin_quick_connect_poll(
     let store = jellyfin_store(state, scope);
     let outcome = state
         .jellyfin
-        .poll_quick_connect(&tenant_owner(scope), &input.handle, state.version, store)
+        .poll_quick_connect(&tenant_owner(scope), &input.handle, store)
         .await?;
     if let JellyfinQuickConnectPoll::Approved { server } = &outcome {
         state.jellyfin.invalidate(&server.id);
@@ -490,7 +508,7 @@ pub async fn jellyfin_quick_connect_cancel(
     let input: QuickConnectHandleArgs = strict_input(args)?;
     state
         .jellyfin
-        .cancel_quick_connect(&tenant_owner(scope), &input.handle, state.version)
+        .cancel_quick_connect(&tenant_owner(scope), &input.handle)
         .await
 }
 
@@ -595,7 +613,7 @@ async fn test_jellyfin(
     let token = read_token_scoped(scope, &row.kind, &row.id).await?;
     let health = state
         .jellyfin
-        .test_connection(row, &token, state.version)
+        .test_connection(row, &token, &client_identity(state, scope, &row.base_url)?)
         .await?;
     state
         .db
@@ -746,7 +764,12 @@ pub async fn media_server_browse(
         "jellyfin" => {
             state
                 .jellyfin
-                .browse(&row, &token, &input, state.version)
+                .browse(
+                    &row,
+                    &token,
+                    &input,
+                    &client_identity(state, scope, &row.base_url)?,
+                )
                 .await?
         }
         "plex" => {
@@ -806,7 +829,13 @@ pub async fn media_server_browse(
         Url::parse(&row.base_url),
         state
             .proxy
-            .ensure(&row.id, &row.base_url, &token, &row.kind)
+            .ensure(
+                &row.id,
+                &row.base_url,
+                &token,
+                &row.kind,
+                &client_identity(state, scope, &row.base_url)?,
+            )
             .await,
     ) {
         (Ok(base), Ok(proxy_base)) => {
@@ -927,7 +956,13 @@ pub async fn media_playback_plan(
     let token = read_token_scoped(scope, &row.kind, &row.id).await?;
     let proxy_base = state
         .proxy
-        .ensure(&row.id, &row.base_url, &token, &row.kind)
+        .ensure(
+            &row.id,
+            &row.base_url,
+            &token,
+            &row.kind,
+            &client_identity(state, scope, &row.base_url)?,
+        )
         .await?;
     let local = load_playback(state, scope, &row.id, &item_id).await?;
     let default_quality = state
@@ -946,7 +981,7 @@ pub async fn media_playback_plan(
                     &proxy_base,
                     local.as_ref(),
                     &default_quality,
-                    state.version,
+                    &client_identity(state, scope, &row.base_url)?,
                 )
                 .await
         }
@@ -998,12 +1033,10 @@ pub async fn media_playback_plan(
                     Url::parse(&row.base_url).map_err(|_| {
                         AppError::media_server_invalid("The stored Jellyfin address is invalid.")
                     })?,
-                    state.version,
+                    &client_identity(state, scope, &row.base_url)?,
                 )?;
                 for id in &session_ids {
-                    let _ = client
-                        .stop_transcode(&token, crate::jellyfin::client::DEVICE_ID, id)
-                        .await;
+                    let _ = client.stop_transcode(&token, id).await;
                 }
                 return Err(AppError::jellyfin_transcode_required(
                     "The Jellyfin transcode proxy could not start. Open the item in Jellyfin instead.",
@@ -1088,9 +1121,9 @@ pub async fn media_transcode_stop(state: &AppState, scope: Scope, args: &Value) 
                 Url::parse(&row.base_url).map_err(|_| {
                     AppError::media_server_invalid("The stored Jellyfin address is invalid.")
                 })?,
-                state.version,
+                &client_identity(state, scope, &row.base_url)?,
             )?
-            .stop_transcode(&token, crate::jellyfin::client::DEVICE_ID, session_id)
+            .stop_transcode(&token, session_id)
             .await
         }
         "plex" => {
@@ -1182,7 +1215,14 @@ pub async fn media_progress_set(
         "jellyfin" => {
             state
                 .jellyfin
-                .report_progress(&row, &token, event, &report, transcode, state.version)
+                .report_progress(
+                    &row,
+                    &token,
+                    event,
+                    &report,
+                    transcode,
+                    &client_identity(state, scope, &row.base_url)?,
+                )
                 .await
         }
         "plex" => {
@@ -1278,7 +1318,13 @@ pub async fn media_continue_list(
                 let value = match read_token_scoped(scope, &server_kind, &server_id).await {
                     Ok(token) => state
                         .proxy
-                        .ensure(&server_id, &server_base_url, &token, &server_kind)
+                        .ensure(
+                            &server_id,
+                            &server_base_url,
+                            &token,
+                            &server_kind,
+                            &client_identity(state, scope, &server_base_url)?,
+                        )
                         .await
                         .ok(),
                     Err(_) => None,
@@ -2698,7 +2744,7 @@ mod integration_tests {
             .requests()
             .iter()
             .filter(|request| request.path == "/Users/Me")
-            .filter_map(|request| request.headers.get("x-emby-token").cloned())
+            .filter_map(|request| request.jellyfin_token().map(str::to_string))
             .collect();
         assert_eq!(
             me_tokens,

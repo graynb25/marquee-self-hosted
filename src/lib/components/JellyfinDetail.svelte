@@ -360,8 +360,8 @@
           <section class="fact-panel">
             <h2>Token handling</h2>
             <p class="fact-note">
-              The Jellyfin access token stays in Windows Credential Manager. It
-              is sent only in the X-Emby-Token header and never in a URL, the
+              The Jellyfin access token stays in the server's encrypted secret
+              store. It is sent only in a request header and never in a URL, the
               database or a log line.
             </p>
           </section>

@@ -21,6 +21,7 @@ use axum::http::{Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 
 use crate::db::scoped;
+use crate::jellyfin::client::ClientIdentity;
 use crate::security::keyring;
 
 use super::front_proxy::RemoteUser;
@@ -110,10 +111,21 @@ pub(super) async fn media_handler(
             }
         };
 
+    let identity =
+        match ClientIdentity::derive(state.app.version, scope.tenant_id, &server.base_url) {
+            Ok(identity) => identity,
+            Err(error) => return error_response(error),
+        };
     let (proxy_base, proxy_state) = match state
         .app
         .proxy
-        .ensure_state(&server.id, &server.base_url, &token, &server.kind)
+        .ensure_state(
+            &server.id,
+            &server.base_url,
+            &token,
+            &server.kind,
+            &identity,
+        )
         .await
     {
         Ok(ensured) => ensured,
@@ -458,7 +470,7 @@ mod tests {
         assert_eq!(requests.len(), 1);
         let request = &requests[0];
         assert_eq!(
-            request.headers.get("x-emby-token").map(String::as_str),
+            request.jellyfin_token(),
             Some(UPSTREAM_TOKEN),
             "the token belongs in the upstream header only"
         );

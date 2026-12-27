@@ -16,7 +16,7 @@ use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use futures_util::StreamExt;
-use reqwest::{redirect::Policy, Client, StatusCode, Url};
+use reqwest::{redirect::Policy, StatusCode, Url};
 use serde::Serialize;
 
 use crate::error::{AppError, AppResult};
@@ -349,7 +349,7 @@ fn next_redirect(current: &Url, location: &str, hops: usize) -> AppResult<Url> {
 }
 
 async fn fetch_text(url: &Url, version: &str, accept: &str) -> AppResult<String> {
-    let http = Client::builder()
+    let http = crate::outbound::public()
         .user_agent(format!("Marquee/{version}"))
         .timeout(Duration::from_secs(10))
         .connect_timeout(Duration::from_secs(5))

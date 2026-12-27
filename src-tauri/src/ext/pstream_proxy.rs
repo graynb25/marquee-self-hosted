@@ -483,7 +483,7 @@ pub struct PstreamProxy {
 
 impl PstreamProxy {
     pub fn new() -> Self {
-        let client = reqwest::Client::builder()
+        let client = crate::outbound::public()
             .user_agent(format!("Marquee/{}", env!("CARGO_PKG_VERSION")))
             .connect_timeout(std::time::Duration::from_secs(5))
             .redirect(reqwest::redirect::Policy::none())

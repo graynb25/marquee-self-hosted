@@ -1,5 +1,3 @@
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-
 use url::Url;
 
 use crate::error::{AppError, AppResult};
@@ -297,7 +295,7 @@ pub fn validate_offer_url(
         .host_str()
         .ok_or_else(|| AppError::offer_url_rejected("That link has no web host."))?;
 
-    if is_local_or_private_host(host) {
+    if crate::outbound::is_private_host(host) {
         return Err(AppError::offer_url_rejected(
             "Local and private network addresses are not allowed.",
         ));
@@ -351,60 +349,6 @@ fn path_matches(path: &str, prefix: &str) -> bool {
     }
     path.strip_prefix(prefix)
         .is_some_and(|rest| rest.starts_with('/'))
-}
-
-fn is_local_or_private_host(host: &str) -> bool {
-    let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
-    if host == "localhost"
-        || host.ends_with(".localhost")
-        || host == "local"
-        || host.ends_with(".local")
-    {
-        return true;
-    }
-
-    if let Some(inner) = host
-        .strip_prefix('[')
-        .and_then(|value| value.strip_suffix(']'))
-    {
-        if let Ok(ip) = inner.parse::<IpAddr>() {
-            return is_private_ip(ip);
-        }
-    }
-
-    if let Ok(ip) = host.parse::<IpAddr>() {
-        return is_private_ip(ip);
-    }
-
-    false
-}
-
-fn is_private_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(ip) => is_private_v4(ip),
-        IpAddr::V6(ip) => is_private_v6(ip),
-    }
-}
-
-fn is_private_v4(ip: Ipv4Addr) -> bool {
-    let octets = ip.octets();
-    ip.is_private()
-        || ip.is_loopback()
-        || ip.is_link_local()
-        || ip.is_unspecified()
-        || ip.is_broadcast()
-        || (octets[0] == 100 && (octets[1] & 0xc0) == 64)
-}
-
-fn is_private_v6(ip: Ipv6Addr) -> bool {
-    if let Some(mapped) = ip.to_ipv4_mapped() {
-        return is_private_v4(mapped);
-    }
-    let segments = ip.segments();
-    ip.is_loopback()
-        || ip.is_unspecified()
-        || (segments[0] & 0xfe00) == 0xfc00
-        || (segments[0] & 0xffc0) == 0xfe80
 }
 
 #[cfg(test)]
@@ -610,9 +554,12 @@ mod tests {
             "fe80::1",
             "::ffff:127.0.0.1",
         ] {
-            assert!(is_local_or_private_host(host), "{host} should be private");
+            assert!(
+                crate::outbound::is_private_host(host),
+                "{host} should be private"
+            );
         }
-        assert!(!is_local_or_private_host("www.netflix.com"));
+        assert!(!crate::outbound::is_private_host("www.netflix.com"));
     }
 
     #[test]

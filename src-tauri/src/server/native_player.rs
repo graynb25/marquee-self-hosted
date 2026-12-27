@@ -163,7 +163,7 @@ impl NativePlayback {
         // confined to the origin of the stored URL, so a stored header is
         // never replayed to a different host; a cross-origin redirect stops
         // and is answered as a failure.
-        let client = reqwest::Client::builder()
+        let client = crate::outbound::public()
             .connect_timeout(Duration::from_secs(5))
             .redirect(reqwest::redirect::Policy::custom(|attempt| {
                 let first = attempt.previous().first();
@@ -177,7 +177,7 @@ impl NativePlayback {
                 }
             }))
             .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+            .expect("native upstream client");
         Self {
             inner: Arc::new(Inner {
                 settings: Mutex::new(settings),

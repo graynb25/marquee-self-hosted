@@ -280,7 +280,7 @@ struct HttpFetcher {
 
 impl HttpFetcher {
     fn new(version: &str) -> AppResult<Self> {
-        let client = Client::builder()
+        let client = crate::outbound::public()
             .user_agent(format!(
                 "Marquee/{version} (+https://github.com/graynb25/marquee)"
             ))

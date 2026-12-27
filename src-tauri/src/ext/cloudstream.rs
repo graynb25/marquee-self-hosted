@@ -7,7 +7,7 @@
 use std::time::Duration;
 
 use futures_util::StreamExt;
-use reqwest::{redirect::Policy, Client, StatusCode, Url};
+use reqwest::{redirect::Policy, StatusCode, Url};
 use serde::Serialize;
 
 use crate::error::{AppError, AppResult};
@@ -127,7 +127,7 @@ pub fn next_redirect_url(current: &Url, location: &str, hops: usize) -> AppResul
 }
 
 pub async fn fetch_plugins(url: &Url, version: &str) -> AppResult<String> {
-    let http = Client::builder()
+    let http = crate::outbound::public()
         .user_agent(format!("Marquee/{version}"))
         .timeout(Duration::from_secs(10))
         .connect_timeout(Duration::from_secs(5))

@@ -46,6 +46,10 @@ never enter the repository.
 - `MARQUEE_DATA_DIR`: data folder. Default `data`, or `/data` in the image.
 - `MARQUEE_DIST_DIR`: built frontend folder. The image sets `/app/dist`.
 - `MARQUEE_SECRET_STORE_PATH`: optional override for the secret store file.
+- `MARQUEE_PRIVATE_SERVERS`: optional, comma separated `host:port` list of
+  media servers on private addresses that users may connect to.
+- `MARQUEE_MEDIA_SERVER_CA_FILE`: optional PEM file with extra certificate
+  authorities to trust for media servers.
 - `RUST_LOG`: optional Rust log filter.
 - `MARQUEE_PROFILING`: optional, `1` turns on profiling mode. It and its
   options are described in [Profiling](docs/PROFILING.md).

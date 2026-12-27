@@ -54,7 +54,7 @@ pub struct AniListClient {
 
 impl AniListClient {
     pub fn new(version: &str) -> AppResult<Self> {
-        let http = Client::builder()
+        let http = crate::outbound::public()
             .user_agent(format!("Marquee/{version}"))
             .timeout(REQUEST_TIMEOUT)
             .connect_timeout(CONNECT_TIMEOUT)

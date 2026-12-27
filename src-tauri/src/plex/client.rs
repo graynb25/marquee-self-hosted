@@ -97,7 +97,7 @@ pub struct PlexClient {
 
 impl PlexClient {
     pub fn new(base_url: Url, version: &str) -> AppResult<Self> {
-        let http = Client::builder()
+        let http = crate::outbound::media_server(&base_url)?
             .user_agent(format!("Marquee/{version}"))
             .timeout(Duration::from_secs(15))
             .connect_timeout(Duration::from_secs(5))
@@ -1300,7 +1300,9 @@ pub fn section_item(server_id: &str, section: &PlexSection) -> MediaItemDto {
 }
 
 fn network_error(error: reqwest::Error) -> AppError {
-    if error.is_timeout() {
+    if let Some(refused) = crate::outbound::refusal(&error) {
+        refused
+    } else if error.is_timeout() {
         AppError::media_server_unreachable("The Plex server did not answer in time.")
     } else if error.is_connect() {
         AppError::media_server_unreachable(

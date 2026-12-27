@@ -28,7 +28,7 @@ pub struct TmdbClient {
 
 impl TmdbClient {
     pub fn new(version: &str) -> AppResult<Self> {
-        let http = Client::builder()
+        let http = crate::outbound::public()
             .user_agent(format!("Marquee/{version}"))
             .timeout(Duration::from_secs(10))
             .connect_timeout(Duration::from_secs(5))

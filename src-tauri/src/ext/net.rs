@@ -4,7 +4,7 @@
 // and separators are rejected so an upstream path normalizer cannot escape a
 // scoped rule.
 
-use std::net::IpAddr;
+pub use crate::outbound::is_private_host;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostRule {
@@ -192,25 +192,6 @@ fn segment_has_token_param(segment: &str) -> bool {
     TOKEN_PARAM_NEEDLES
         .iter()
         .any(|needle| lowered.contains(needle))
-}
-
-pub fn is_private_host(host: &str) -> bool {
-    let host = host.trim_end_matches('.').to_ascii_lowercase();
-    if host == "localhost" || host.ends_with(".localhost") || host.ends_with(".local") {
-        return true;
-    }
-    match host.parse::<IpAddr>() {
-        Ok(IpAddr::V4(ip)) => {
-            ip.is_private() || ip.is_loopback() || ip.is_link_local() || ip.is_unspecified()
-        }
-        Ok(IpAddr::V6(ip)) => {
-            ip.is_loopback()
-                || ip.is_unspecified()
-                || ip.is_unique_local()
-                || ip.is_unicast_link_local()
-        }
-        Err(_) => false,
-    }
 }
 
 fn path_prefix_matches(prefix: &str, path: &str) -> bool {

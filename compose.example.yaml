@@ -17,10 +17,14 @@ services:
       - APP_SECRET_KEY
       - FRONT_PROXY_SHARED_SECRET
       - RUST_LOG
+      # Media servers on your own network, as host:port. Private addresses are
+      # refused unless listed here. See docs/OUTBOUND-ACCESS.md.
+      # - MARQUEE_PRIVATE_SERVERS=jellyfin:8096,192.168.1.50:32400
     volumes:
       - marquee-data:/data
     networks:
       - front-proxy
+      - outbound
     # No ports section on purpose: publishing 8787 would bypass the proxy.
 
 volumes:
@@ -29,3 +33,5 @@ volumes:
 networks:
   front-proxy:
     internal: true
+  # Lets the app reach TMDB, media servers and addons. Nothing else joins it.
+  outbound:

@@ -669,6 +669,7 @@ export interface JellyfinQuickConnectStartInput {
 export interface JellyfinQuickConnectStart {
   handle: string;
   code: string;
+  approveUrl: string;
   serverName: string;
   version: string;
 }

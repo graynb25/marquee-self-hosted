@@ -14,8 +14,8 @@ use crate::domain::{
 };
 use crate::error::{AppError, AppResult};
 use crate::jellyfin::client::{
-    AuthSession, JellyfinClient, PlaybackInfo, PlaybackMediaSource, PlaybackReport,
-    PlaybackReportEvent, PublicInfo, QuickConnectInitiate, QuickConnectStatus, DEVICE_ID,
+    AuthSession, ClientIdentity, JellyfinClient, PlaybackInfo, PlaybackMediaSource, PlaybackReport,
+    PlaybackReportEvent, PublicInfo, QuickConnectInitiate, QuickConnectStatus,
 };
 use crate::media_server_url::NormalizedServerUrl;
 use crate::player::{
@@ -79,6 +79,7 @@ struct PendingQuickConnect {
     owner: String,
     base_url: String,
     url: Url,
+    identity: ClientIdentity,
     secret: String,
     server_name: String,
     version: String,
@@ -91,6 +92,7 @@ impl Clone for PendingQuickConnect {
             owner: self.owner.clone(),
             base_url: self.base_url.clone(),
             url: self.url.clone(),
+            identity: self.identity.clone(),
             secret: self.secret.clone(),
             server_name: self.server_name.clone(),
             version: self.version.clone(),
@@ -123,7 +125,7 @@ fn valid_quick_connect_handle(handle: &str) -> bool {
 /// password sign-in and Quick Connect approval call it, so the token path, the
 /// duplicate rule and the rollback cannot drift apart.
 pub trait JellyfinSessionStore: Send + Sync + 'static {
-    fn find_server(&self, base_url: &str, user_id: &str) -> AppResult<Option<String>>;
+    fn find_server(&self, base_url: &str, user_id: &str) -> AppResult<Option<MediaServerRecord>>;
     fn write_token(&self, server_id: &str, token: &str) -> AppResult<()>;
     fn delete_token(&self, server_id: &str) -> AppResult<()>;
     fn insert_server(&self, record: &MediaServerRecord) -> AppResult<()>;
@@ -144,11 +146,11 @@ pub fn complete_jellyfin_sign_in(
     let token = session.token().to_string();
     let user_id = session.user_id;
     let user_name = session.user_name;
-    let duplicate = store.find_server(context.base_url, &user_id)?;
-    if let Some(existing) = duplicate {
-        return Err(AppError::media_server_invalid(format!(
-            "That Jellyfin account is already connected as {existing}."
-        )));
+    // This sign-in already revoked the stored token, so the connection has to
+    // take the new one.
+    if let Some(existing) = store.find_server(context.base_url, &user_id)? {
+        store.write_token(&existing.id, &token)?;
+        return Ok(media_server_summary(&existing, true));
     }
 
     let server_id = new_media_server_id("jellyfin", context.base_url, &user_id);
@@ -220,6 +222,7 @@ impl JellyfinService {
         owner: &str,
         normalized: &NormalizedServerUrl,
         public: &PublicInfo,
+        identity: &ClientIdentity,
         initiate: QuickConnectInitiate,
     ) -> AppResult<JellyfinQuickConnectStart> {
         let code = initiate.code().trim();
@@ -254,6 +257,7 @@ impl JellyfinService {
                 owner: owner.to_string(),
                 base_url: normalized.display.clone(),
                 url: normalized.url.clone(),
+                identity: identity.clone(),
                 secret: initiate.secret().to_string(),
                 server_name: public.server_name.clone(),
                 version: public.version.clone(),
@@ -263,6 +267,7 @@ impl JellyfinService {
         Ok(JellyfinQuickConnectStart {
             handle,
             code: code.to_string(),
+            approve_url: format!("{}/web/#/quickconnect", normalized.display),
             server_name: public.server_name.clone(),
             version: public.version.clone(),
         })
@@ -274,7 +279,6 @@ impl JellyfinService {
         &self,
         owner: &str,
         handle: &str,
-        version: &str,
         store: Arc<dyn JellyfinSessionStore>,
     ) -> AppResult<JellyfinQuickConnectPoll> {
         if !valid_quick_connect_handle(handle) {
@@ -295,7 +299,7 @@ impl JellyfinService {
             entry.clone()
         };
 
-        let client = JellyfinClient::new(pending.url.clone(), version)?;
+        let client = JellyfinClient::new(pending.url.clone(), &pending.identity)?;
         let status = client.quick_connect_connect(&pending.secret).await?;
         match status {
             QuickConnectStatus::Waiting => Ok(JellyfinQuickConnectPoll::Waiting),
@@ -340,12 +344,7 @@ impl JellyfinService {
         }
     }
 
-    pub async fn cancel_quick_connect(
-        &self,
-        owner: &str,
-        handle: &str,
-        version: &str,
-    ) -> AppResult<()> {
+    pub async fn cancel_quick_connect(&self, owner: &str, handle: &str) -> AppResult<()> {
         if !valid_quick_connect_handle(handle) {
             return Err(quick_connect_handle_error());
         }
@@ -361,7 +360,7 @@ impl JellyfinService {
                 _ => return Err(quick_connect_handle_error()),
             }
         };
-        let client = JellyfinClient::new(pending.url, version)?;
+        let client = JellyfinClient::new(pending.url, &pending.identity)?;
         let _ = client.quick_connect_cancel(&pending.secret).await;
         Ok(())
     }
@@ -387,12 +386,12 @@ impl JellyfinService {
         &self,
         server: &MediaServerRecord,
         token: &str,
-        version: &str,
+        identity: &ClientIdentity,
     ) -> AppResult<HealthSnapshot> {
         let base_url = Url::parse(&server.base_url).map_err(|_| {
             AppError::media_server_invalid("The stored Jellyfin address is invalid.")
         })?;
-        let client = JellyfinClient::new(base_url, version)?.for_server(&server.id);
+        let client = JellyfinClient::new(base_url, identity)?.for_server(&server.id);
         let public = client.public_info().await?;
         let me = client.me(token).await?;
         if !server.user_id.is_empty() && me.user_id != server.user_id {
@@ -413,7 +412,7 @@ impl JellyfinService {
         server: &MediaServerRecord,
         token: &str,
         input: &MediaServerBrowseInput,
-        version: &str,
+        identity: &ClientIdentity,
     ) -> AppResult<MediaItemPage> {
         let page = input.page.unwrap_or(1).clamp(1, 500);
         let per_page = input.per_page.unwrap_or(40).clamp(1, 100);
@@ -452,7 +451,7 @@ impl JellyfinService {
         let base_url = Url::parse(&server.base_url).map_err(|_| {
             AppError::media_server_invalid("The stored Jellyfin address is invalid.")
         })?;
-        let client = JellyfinClient::new(base_url, version)?.for_server(&server.id);
+        let client = JellyfinClient::new(base_url, identity)?.for_server(&server.id);
         let start = (page - 1) * per_page;
 
         let (parent, items, total) = match parent_id.as_deref() {
@@ -527,12 +526,12 @@ impl JellyfinService {
         proxy_base: &str,
         local_playback: Option<&MediaPlaybackRecord>,
         default_quality: &str,
-        version: &str,
+        identity: &ClientIdentity,
     ) -> AppResult<PlaybackPlan> {
         let base_url = Url::parse(&server.base_url).map_err(|_| {
             AppError::media_server_invalid("The stored Jellyfin address is invalid.")
         })?;
-        let client = JellyfinClient::new(base_url.clone(), version)?.for_server(&server.id);
+        let client = JellyfinClient::new(base_url.clone(), identity)?.for_server(&server.id);
         let item_id = crate::domain::parse_media_item_id(&server.id, item_id).to_string();
         let (item, server_resume) = client
             .item_with_resume(token, &server.user_id, &item_id)
@@ -776,6 +775,7 @@ impl JellyfinService {
         let auto_url = proxy_transcode_url(
             base,
             proxy_base,
+            client.device_id(),
             &returned_url,
             &item.item_id,
             &source_id,
@@ -802,6 +802,7 @@ impl JellyfinService {
             let url = proxy_transcode_url(
                 base,
                 proxy_base,
+                client.device_id(),
                 &returned_url,
                 &item.item_id,
                 &source_id,
@@ -881,12 +882,12 @@ impl JellyfinService {
         event: PlaybackReportEvent,
         report: &PlaybackReport<'_>,
         transcode: bool,
-        version: &str,
+        identity: &ClientIdentity,
     ) -> AppResult<()> {
         let base_url = Url::parse(&server.base_url).map_err(|_| {
             AppError::media_server_invalid("The stored Jellyfin address is invalid.")
         })?;
-        let client = JellyfinClient::new(base_url, version)?.for_server(&server.id);
+        let client = JellyfinClient::new(base_url, identity)?.for_server(&server.id);
         let report = PlaybackReport {
             transcode,
             ..report.clone()
@@ -926,7 +927,7 @@ impl JellyfinService {
 
 /// Query names that carry a media-server token. Jellyfin writes `ApiKey` into
 /// `TranscodingUrl`, so it is removed before the URL reaches the player. The
-/// proxy adds the real token back in `X-Emby-Token` on the upstream request.
+/// proxy adds the real token back in `Authorization` on the upstream request.
 const TRANSCODE_TOKEN_QUERY_NAMES: &[&str] = &[
     "api_key",
     "apikey",
@@ -955,6 +956,7 @@ fn upsert_query(pairs: &mut Vec<(String, String)>, name: &str, value: &str) {
 fn proxy_transcode_url(
     base: &Url,
     proxy_base: &str,
+    device_id: &str,
     returned: &str,
     item_id: &str,
     source_id: &str,
@@ -1004,7 +1006,7 @@ fn proxy_transcode_url(
             .map(|(name, value)| (name.into_owned(), value.into_owned()))
             .collect();
     upsert_query(&mut pairs, "MediaSourceId", source_id);
-    upsert_query(&mut pairs, "DeviceId", DEVICE_ID);
+    upsert_query(&mut pairs, "DeviceId", device_id);
     upsert_query(&mut pairs, "PlaySessionId", play_session_id);
     upsert_query(&mut pairs, "Container", "ts");
     upsert_query(&mut pairs, "VideoCodec", "h264");
@@ -1312,6 +1314,7 @@ pub fn rewrite_item_image_urls(item: &mut MediaItemDto, base: &Url, proxy_base: 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::jellyfin::client::TEST_DEVICE_ID;
     use crate::jellyfin::mock::{MockJellyfin, Reply};
 
     fn server(base_url: &str) -> MediaServerRecord {
@@ -1356,7 +1359,12 @@ mod tests {
         let row = server(mock.base_url().as_str().trim_end_matches('/'));
 
         let views = service
-            .browse(&row, "tok", &MediaServerBrowseInput::default(), "0.1.0")
+            .browse(
+                &row,
+                "tok",
+                &MediaServerBrowseInput::default(),
+                &ClientIdentity::for_test(),
+            )
             .await
             .expect("views");
         assert_eq!(views.items.len(), 1);
@@ -1369,7 +1377,7 @@ mod tests {
             ..MediaServerBrowseInput::default()
         };
         let page = service
-            .browse(&row, "tok", &input, "0.1.0")
+            .browse(&row, "tok", &input, &ClientIdentity::for_test())
             .await
             .expect("items");
         assert_eq!(
@@ -1381,7 +1389,7 @@ mod tests {
 
         let before = mock.requests().len();
         let cached = service
-            .browse(&row, "tok", &input, "0.1.0")
+            .browse(&row, "tok", &input, &ClientIdentity::for_test())
             .await
             .expect("cached items");
         assert_eq!(cached.items.len(), 1);
@@ -1398,7 +1406,7 @@ mod tests {
             "RunTimeTicks":72000000000,
             "SupportsTranscoding":true,
             "MediaStreams":[{"Type":"Video","Codec":"hevc","Index":0}],
-            "TranscodingUrl":"/videos/movie-1/master.m3u8?MediaSourceId=source-1&DeviceId=marquee-desktop&VideoCodec=h264&AudioCodec=aac&VideoBitrate=8000000&AudioBitrate=128000&PlaySessionId=play-session-1&ApiKey=server-token-xyz&SegmentContainer=ts&MinSegments=1&BreakOnNonKeyFrames=true&RequireAvc=false&EnableAudioVbrEncoding=true&TranscodeReasons=ContainerNotSupported,VideoCodecNotSupported,AudioCodecNotSupported"
+            "TranscodingUrl":"/videos/movie-1/master.m3u8?MediaSourceId=source-1&DeviceId=marquee-test-device&VideoCodec=h264&AudioCodec=aac&VideoBitrate=8000000&AudioBitrate=128000&PlaySessionId=play-session-1&ApiKey=server-token-xyz&SegmentContainer=ts&MinSegments=1&BreakOnNonKeyFrames=true&RequireAvc=false&EnableAudioVbrEncoding=true&TranscodeReasons=ContainerNotSupported,VideoCodecNotSupported,AudioCodecNotSupported"
         }]
     }"#;
 
@@ -1465,7 +1473,7 @@ mod tests {
                 proxy_base,
                 Some(&local),
                 "auto",
-                "0.1.0",
+                &ClientIdentity::for_test(),
             )
             .await
             .expect("plan");
@@ -1506,13 +1514,7 @@ mod tests {
             .iter()
             .find(|request| request.path.starts_with("/Items/movie-1/PlaybackInfo"))
             .expect("playback info");
-        assert_eq!(
-            playback_info
-                .headers
-                .get("x-emby-token")
-                .map(String::as_str),
-            Some("tok")
-        );
+        assert_eq!(playback_info.jellyfin_token(), Some("tok"));
         assert!(!playback_info.path.contains("tok"));
     }
 
@@ -1546,7 +1548,7 @@ mod tests {
                 "http://127.0.0.1:4567/proxytoken",
                 Some(&local),
                 "auto",
-                "0.1.0",
+                &ClientIdentity::for_test(),
             )
             .await
             .expect("plan");
@@ -1588,7 +1590,7 @@ mod tests {
                 proxy_base,
                 Some(&local),
                 "auto",
-                "0.1.0",
+                &ClientIdentity::for_test(),
             )
             .await
             .expect("transcode plan");
@@ -1687,7 +1689,7 @@ mod tests {
             };
             for (name, value) in [
                 ("MediaSourceId", "source-1"),
-                ("DeviceId", DEVICE_ID),
+                ("DeviceId", TEST_DEVICE_ID),
                 ("PlaySessionId", session),
                 ("Container", "ts"),
                 ("VideoCodec", "h264"),
@@ -1723,10 +1725,7 @@ mod tests {
                 request.method == "POST" && request.path.starts_with("/Items/movie-1/PlaybackInfo")
             })
             .expect("PlaybackInfo request");
-        assert_eq!(
-            info.headers.get("x-emby-token").map(String::as_str),
-            Some("tok-secret")
-        );
+        assert_eq!(info.jellyfin_token(), Some("tok-secret"));
         assert!(!info.path.contains("tok-secret"));
         assert!(!info.body.contains("tok-secret"));
         assert!(info.body.contains("DeviceProfile"));
@@ -1748,7 +1747,7 @@ mod tests {
                     Reply::json(
                         200,
                         format!(
-                            r#"{{"PlaySessionId":"session-{height}","MediaSources":[{{"Id":"source-1","Container":"mkv","RunTimeTicks":72000000000,"SupportsTranscoding":true,"MediaStreams":[{{"Type":"Video","Codec":"hevc","Index":0,"Height":{height}}}],"TranscodingUrl":"/videos/movie-1/master.m3u8?MediaSourceId=source-1&DeviceId=marquee-desktop&VideoCodec=h264&AudioCodec=aac&PlaySessionId=session-{height}&ApiKey=server-token-xyz"}}]}}"#
+                            r#"{{"PlaySessionId":"session-{height}","MediaSources":[{{"Id":"source-1","Container":"mkv","RunTimeTicks":72000000000,"SupportsTranscoding":true,"MediaStreams":[{{"Type":"Video","Codec":"hevc","Index":0,"Height":{height}}}],"TranscodingUrl":"/videos/movie-1/master.m3u8?MediaSourceId=source-1&DeviceId=marquee-test-device&VideoCodec=h264&AudioCodec=aac&PlaySessionId=session-{height}&ApiKey=server-token-xyz"}}]}}"#
                         ),
                     )
                 } else {
@@ -1765,7 +1764,7 @@ mod tests {
                     "http://127.0.0.1:4567/proxytoken",
                     None,
                     "480p",
-                    "0.1.0",
+                    &ClientIdentity::for_test(),
                 )
                 .await
                 .expect("transcode plan");
@@ -1840,6 +1839,7 @@ mod tests {
                 mock.base_url().as_str(),
                 "tok-secret",
                 "jellyfin",
+                &ClientIdentity::for_test(),
             )
             .await
             .expect("proxy");
@@ -1853,7 +1853,7 @@ mod tests {
                 &proxy_base,
                 None,
                 "auto",
-                "0.1.0",
+                &ClientIdentity::for_test(),
             )
             .await
             .expect("transcode plan");
@@ -1941,10 +1941,7 @@ mod tests {
 
         for request in mock.requests() {
             if request.path.starts_with("/Items/") || request.path.starts_with("/Videos/") {
-                assert_eq!(
-                    request.headers.get("x-emby-token").map(String::as_str),
-                    Some("tok-secret")
-                );
+                assert_eq!(request.jellyfin_token(), Some("tok-secret"));
             }
             assert!(!request.path.contains("tok-secret"));
             assert!(!request.path.to_ascii_lowercase().contains("apikey"));
@@ -1975,7 +1972,7 @@ mod tests {
                 "http://127.0.0.1:4567/proxytoken",
                 None,
                 "auto",
-                "0.1.0",
+                &ClientIdentity::for_test(),
             )
             .await
             .expect("direct plan");
@@ -2025,7 +2022,7 @@ mod tests {
                 "http://127.0.0.1:4567/proxytoken",
                 None,
                 "auto",
-                "0.1.0",
+                &ClientIdentity::for_test(),
             )
             .await
             .expect_err("failed start");
@@ -2129,7 +2126,7 @@ mod tests {
                 proxy_base,
                 None,
                 "auto",
-                "0.1.0",
+                &ClientIdentity::for_test(),
             )
             .await
             .expect("plan");
@@ -2154,14 +2151,30 @@ mod tests {
         }
 
         let uhd = service
-            .playback_plan(&row, "tok", "movie-1", proxy_base, None, "4k", "0.1.0")
+            .playback_plan(
+                &row,
+                "tok",
+                "movie-1",
+                proxy_base,
+                None,
+                "4k",
+                &ClientIdentity::for_test(),
+            )
             .await
             .expect("4k plan");
         assert_eq!(uhd.default_variant_id, "source-uhd");
         assert_eq!(uhd.url, uhd.variants[0].url);
 
         let sd = service
-            .playback_plan(&row, "tok", "movie-1", proxy_base, None, "480p", "0.1.0")
+            .playback_plan(
+                &row,
+                "tok",
+                "movie-1",
+                proxy_base,
+                None,
+                "480p",
+                &ClientIdentity::for_test(),
+            )
             .await
             .expect("480 plan");
         assert_eq!(sd.default_variant_id, "source-hd");
@@ -2191,7 +2204,7 @@ mod tests {
         let service = JellyfinService::new();
         let row = server(mock.base_url().as_str().trim_end_matches('/'));
         let health = service
-            .test_connection(&row, "tok", "0.1.0")
+            .test_connection(&row, "tok", &ClientIdentity::for_test())
             .await
             .expect("health");
         assert_eq!(health.server_name, "Living Room");
@@ -2202,9 +2215,6 @@ mod tests {
             .into_iter()
             .find(|request| request.path == "/Users/Me")
             .expect("me request");
-        assert_eq!(
-            me.headers.get("x-emby-token").map(String::as_str),
-            Some("tok")
-        );
+        assert_eq!(me.jellyfin_token(), Some("tok"));
     }
 }

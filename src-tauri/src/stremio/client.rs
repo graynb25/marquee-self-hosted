@@ -6,7 +6,7 @@ use reqwest::{Client, StatusCode, Url};
 use serde_json::Value;
 
 use crate::error::{AppError, AppResult};
-use crate::media_server_url::is_private_host;
+use crate::outbound::is_private_host;
 
 /// Cap for one manifest download. A manifest is small JSON; anything larger is
 /// rejected before it can fill memory.
@@ -118,7 +118,7 @@ pub fn next_redirect_url(current: &Url, location: &str, hops: usize) -> AppResul
 /// manifest URL. Timeout is 10 seconds, the body is capped at 5 MB and every
 /// redirect hop is rechecked.
 pub async fn fetch_manifest(manifest_url: &Url, version: &str) -> AppResult<ValidatedManifest> {
-    let http = Client::builder()
+    let http = crate::outbound::public()
         .user_agent(format!("Marquee/{version}"))
         .timeout(Duration::from_secs(10))
         .connect_timeout(Duration::from_secs(5))
@@ -470,7 +470,7 @@ pub fn has_meta_resource(resources: &[String]) -> bool {
 /// Build a shared HTTP client for meta lookups. Timeout is 5 seconds and
 /// no redirects are followed here. Redirects are handled manually.
 pub fn meta_client(version: &str) -> AppResult<Client> {
-    Client::builder()
+    crate::outbound::public()
         .user_agent(format!("Marquee/{version}"))
         .timeout(Duration::from_secs(META_TIMEOUT_SECS))
         .connect_timeout(Duration::from_secs(META_TIMEOUT_SECS))

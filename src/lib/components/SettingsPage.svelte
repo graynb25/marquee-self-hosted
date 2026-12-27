@@ -73,18 +73,19 @@
   let jellyfinRemoveId = $state("");
   let jellyfinPreview = $state<DemoJellyfinState>(getDemoJellyfinState());
 
-  let jellyfinMode = $state<"password" | "quick">("password");
+  let jellyfinMode = $state<"password" | "quick">(hasBackend() ? "quick" : "password");
   let jellyfinQuickState = $state<
-    "idle" | "starting" | "waiting" | "approved" | "expired" | "canceled" | "disabled" | "error"
+    "idle" | "starting" | "waiting" | "approved" | "expired" | "canceled" | "error"
   >("idle");
   let jellyfinQuickCode = $state("");
+  let jellyfinApproveUrl = $state("");
   let jellyfinQuickHandle = $state("");
   let jellyfinQuickTimer: number | undefined;
   let jellyfinQuickPolling = false;
   let jellyfinOpening = $state("");
 
   const QUICK_INSTRUCTION =
-    "Waiting for approval. In Jellyfin, open the user menu, then Quick Connect.";
+    "Waiting for approval. Sign in to Jellyfin the way you normally do, single sign-on included, then choose Quick Connect in the user menu and enter the code.";
   const QUICK_EXPIRED = "The code expired. Start again.";
   const QUICK_CANCELED = "Quick Connect canceled.";
 
@@ -366,14 +367,19 @@
       });
       jellyfinQuickHandle = started.handle;
       jellyfinQuickCode = started.code;
+      jellyfinApproveUrl = started.approveUrl;
       jellyfinQuickState = "waiting";
       jellyfinMessage = QUICK_INSTRUCTION;
       jellyfinTone = "info";
       jellyfinQuickTimer = window.setInterval(() => void pollQuickConnect(), 2000);
     } catch (error) {
       const message = describeApiError(error);
-      jellyfinQuickState =
-        message === JELLYFIN_QUICK_CONNECT_DISABLED ? "disabled" : "error";
+      if (message === JELLYFIN_QUICK_CONNECT_DISABLED) {
+        setJellyfinMode("password");
+        jellyfinMessage = message;
+        return;
+      }
+      jellyfinQuickState = "error";
       jellyfinMessage = message;
       jellyfinTone = "error";
     } finally {
@@ -1115,11 +1121,11 @@
             <label class="grant-check">
               <input
                 type="checkbox"
-                checked={jellyfinMode === "quick"}
+                checked={jellyfinMode === "password"}
                 onchange={() =>
                   setJellyfinMode(jellyfinMode === "quick" ? "password" : "quick")}
               />
-              <span>Sign in with Quick Connect</span>
+              <span>Use a username and password instead</span>
             </label>
 
             {#if jellyfinMode === "quick"}
@@ -1134,14 +1140,14 @@
                 {:else if jellyfinQuickState === "waiting"}
                   <p><b>Enter this code in Jellyfin: {jellyfinQuickCode}</b></p>
                   <div class="pin-actions">
-                    <button
-                      type="button"
+                    <a
                       class="button-line"
-                      onclick={() => void openSavedJellyfin()}
-                      disabled={jellyfinOpening.length > 0}
+                      href={jellyfinApproveUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
                     >
-                      {jellyfinOpening.length > 0 ? "Opening..." : "Open Jellyfin"}
-                    </button>
+                      Open Jellyfin to approve
+                    </a>
                     <span class="pin-wait">Server: {jellyfinUrl.trim()}</span>
                   </div>
                 {/if}
@@ -1176,7 +1182,8 @@
               <div class="private-grant">
                 <p>
                   <b>{jellyfinHost}</b> is a private network address. Marquee
-                  will not contact it until you grant permission.
+                  will not contact it until you grant permission. The person who
+                  hosts this server must also have allowed it.
                 </p>
                 <label class="grant-check">
                   <input type="checkbox" bind:checked={jellyfinGrant} />
@@ -1225,9 +1232,9 @@
                 >
                   {jellyfinQuickState === "starting"
                     ? "Starting..."
-                    : jellyfinQuickState === "waiting" ||
+                    : jellyfinQuickState === "idle" ||
                         jellyfinQuickState === "approved"
-                      ? "Start Quick Connect"
+                      ? "Connect"
                       : "Start again"}
                 </button>
                 {#if jellyfinQuickState === "waiting"}
@@ -1315,7 +1322,7 @@
 
         <p class="panel-note">
           {backend
-            ? "Marquee talks to the server directly. The access token is stored by Marquee, sent only in the X-Emby-Token header and never written to the database or a URL. Playback, images and progress go through Marquee with a separate session token."
+            ? "Marquee talks to the server directly. The access token is stored by Marquee, sent only in a request header and never written to the database or a URL. Playback, images and progress go through Marquee with a separate session token."
             : "This browser preview uses a sample Jellyfin library and a labelled sample clip for playback. The desktop app contacts the real server and keeps the access token in Windows Credential Manager."}
         </p>
       </section>
@@ -1481,7 +1488,8 @@
               <div class="private-grant">
                 <p>
                   <b>{plexHost}</b> is a private network address. Marquee will not
-                  contact it until you grant permission.
+                  contact it until you grant permission. The person who hosts
+                  this server must also have allowed it.
                 </p>
                 <label class="grant-check">
                   <input type="checkbox" bind:checked={plexGrant} />

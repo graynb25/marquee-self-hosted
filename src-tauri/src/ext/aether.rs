@@ -7,7 +7,7 @@
 use std::time::Duration;
 
 use futures_util::StreamExt;
-use reqwest::{redirect::Policy, Client, StatusCode, Url};
+use reqwest::{redirect::Policy, StatusCode, Url};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{AppError, AppResult};
@@ -155,7 +155,7 @@ pub async fn fetch_pack_web(url: &Url, version: &str) -> AppResult<String> {
 
 async fn fetch_pack_with(url: &Url, version: &str, pin_host: bool) -> AppResult<String> {
     let pack_host = url.host_str().unwrap_or_default().to_string();
-    let http = Client::builder()
+    let http = crate::outbound::public()
         .user_agent(format!("Marquee/{version}"))
         .timeout(Duration::from_secs(10))
         .connect_timeout(Duration::from_secs(5))

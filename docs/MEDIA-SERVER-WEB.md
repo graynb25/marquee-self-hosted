@@ -25,6 +25,22 @@ Code folder: `REPO_PLACEHOLDER`
 | `media_playback_open` | Return a validated token-free item page URL for the browser to open |
 | `media_server_open` | Return a validated token-free server web page URL for the browser to open |
 
+## Signing in to Jellyfin
+
+Marquee does not try to reproduce a server's login page. A Jellyfin server can use passwords, LDAP, a single sign-on plugin or several at once, and Marquee only needs the access token at the end.
+
+- **Quick Connect is the default.** Marquee shows a code and links to Jellyfin's own Quick Connect page. The user signs in there however that server allows, then approves the code. This works the same on a stock server and on one with single sign-on, where many users have no Jellyfin password. Marquee never sees the password.
+- **Username and password is the fallback.** When a server has Quick Connect turned off, the form switches to it.
+- **API keys are not offered.** A Jellyfin API key has administrator access and no user, so it is the wrong credential for one person's library.
+
+How Marquee identifies itself:
+
+- `DeviceId` is an HMAC under `APP_SECRET_KEY` of the tenant and the server address. Jellyfin keeps one token per user and device id and revokes the old one at each sign-in, so a shared id made two Marquee installs sign each other out.
+- The token travels in `Authorization: MediaBrowser ..., Token="..."`, the form Jellyfin documents. `X-Emby-Token` stops working when a server turns `EnableLegacyAuthorization` off.
+- Signing in again to a connected account replaces the stored token, because Jellyfin has already revoked it.
+
+Connections made before this change keep working. Jellyfin looks the user up by token, not by device id.
+
 ## Adaptation map
 
 Differences are the web edges only. The copied media services, clients and proxy core are reused, and the desktop Tauri path for external opens is unchanged.

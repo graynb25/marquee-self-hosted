@@ -11,12 +11,81 @@ use serde_json::{json, Value};
 use crate::domain::{media_item_boundary_id, MediaItemDto};
 use crate::error::{AppError, AppResult};
 
-pub const TOKEN_HEADER: &str = "X-Emby-Token";
-/// The device id Jellyfin sees on playback and on the active encoding record.
-pub const DEVICE_ID: &str = "marquee-desktop";
 pub const QUICK_CONNECT_DISABLED_MESSAGE: &str =
     "This server does not offer Quick Connect. Use the password form.";
 const TICKS_PER_SECOND: i64 = 10_000_000;
+
+/// How Marquee introduces itself to one Jellyfin server.
+///
+/// Jellyfin keeps one token per user and device id, and a new sign-in revokes
+/// the previous token for that pair. The id is therefore distinct for every
+/// install, tenant and server address, and stable across restarts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClientIdentity {
+    version: String,
+    device_id: String,
+}
+
+impl ClientIdentity {
+    pub fn derive(version: &str, tenant_id: i64, base_url: &str) -> AppResult<Self> {
+        let id = crate::storage_crypto::derive_identifier(
+            "jellyfin-device-v1",
+            &[&tenant_id.to_string(), base_url],
+        )
+        .map_err(|_| AppError::keyring_unavailable())?;
+        Ok(Self {
+            version: version.to_string(),
+            device_id: format!("marquee-{id}"),
+        })
+    }
+
+    pub fn device_id(&self) -> &str {
+        &self.device_id
+    }
+
+    /// The `Authorization` value Jellyfin documents. `X-Emby-Token` is a legacy
+    /// form that a server can refuse with `EnableLegacyAuthorization` off.
+    /// Jellyfin reads the `Token` field without percent-decoding it, so the
+    /// token is sent exactly as stored. A token with any other character is
+    /// refused rather than escaped, so a header value can never gain a quote,
+    /// a comma, a field or a line break.
+    pub fn authorization(&self, token: Option<&str>) -> AppResult<String> {
+        let mut value = format!(
+            "MediaBrowser Client=\"Marquee\", Device=\"Marquee Self-Hosted\", DeviceId=\"{}\", Version=\"{}\"",
+            self.device_id, self.version
+        );
+        if let Some(token) = token {
+            if !is_header_safe_token(token) {
+                return Err(AppError::media_server_invalid(
+                    "The stored Jellyfin token has characters Marquee cannot send. Connect the server again.",
+                ));
+            }
+            value.push_str(&format!(", Token=\"{token}\""));
+        }
+        Ok(value)
+    }
+
+    #[cfg(test)]
+    pub fn for_test() -> Self {
+        Self {
+            version: "0.1.0".to_string(),
+            device_id: TEST_DEVICE_ID.to_string(),
+        }
+    }
+}
+
+/// Jellyfin tokens are hex, and base64 characters are the most a token can
+/// reasonably carry. Those pass unchanged. Anything else is refused, because
+/// escaping it would need a decoder on the server side that Jellyfin lacks.
+fn is_header_safe_token(token: &str) -> bool {
+    token.bytes().all(|byte| {
+        byte.is_ascii_alphanumeric()
+            || matches!(byte, b'-' | b'_' | b'.' | b'~' | b'+' | b'/' | b'=')
+    })
+}
+
+#[cfg(test)]
+pub const TEST_DEVICE_ID: &str = "marquee-test-device";
 
 #[derive(Debug, Clone)]
 pub struct PublicInfo {
@@ -173,14 +242,14 @@ pub struct PlaybackReport<'a> {
 pub struct JellyfinClient {
     http: Client,
     base_url: Url,
-    version: String,
+    identity: ClientIdentity,
     server_id: Option<String>,
 }
 
 impl JellyfinClient {
-    pub fn new(base_url: Url, version: &str) -> AppResult<Self> {
-        let http = Client::builder()
-            .user_agent(format!("Marquee/{version}"))
+    pub fn new(base_url: Url, identity: &ClientIdentity) -> AppResult<Self> {
+        let http = crate::outbound::media_server(&base_url)?
+            .user_agent(format!("Marquee/{}", identity.version))
             .timeout(Duration::from_secs(15))
             .connect_timeout(Duration::from_secs(5))
             .redirect(reqwest::redirect::Policy::none())
@@ -191,7 +260,7 @@ impl JellyfinClient {
         Ok(Self {
             http,
             base_url,
-            version: version.to_string(),
+            identity: identity.clone(),
             server_id: None,
         })
     }
@@ -216,11 +285,8 @@ impl JellyfinClient {
         Ok(url)
     }
 
-    fn authorization_header(&self) -> String {
-        format!(
-            "MediaBrowser Client=\"Marquee\", Device=\"Marquee Desktop\", DeviceId=\"marquee-desktop\", Version=\"{}\"",
-            self.version
-        )
+    pub fn device_id(&self) -> &str {
+        self.identity.device_id()
     }
 
     pub async fn public_info(&self) -> AppResult<PublicInfo> {
@@ -265,7 +331,7 @@ impl JellyfinClient {
             .http
             .request(Method::POST, url)
             .header(ACCEPT, "application/json")
-            .header(AUTHORIZATION, self.authorization_header())
+            .header(AUTHORIZATION, self.identity.authorization(None)?)
             .send()
             .await
             .map_err(network_error)?;
@@ -305,7 +371,7 @@ impl JellyfinClient {
             .http
             .request(Method::GET, url)
             .header(ACCEPT, "application/json")
-            .header(AUTHORIZATION, self.authorization_header())
+            .header(AUTHORIZATION, self.identity.authorization(None)?)
             .send()
             .await
             .map_err(network_error)?;
@@ -569,15 +635,10 @@ impl JellyfinClient {
 
     /// End a Jellyfin transcode. An already-ended encoding answers 404 and is
     /// treated as stopped, just like the Plex stop path.
-    pub async fn stop_transcode(
-        &self,
-        token: &str,
-        device_id: &str,
-        play_session_id: &str,
-    ) -> AppResult<()> {
+    pub async fn stop_transcode(&self, token: &str, play_session_id: &str) -> AppResult<()> {
         let mut url = self.endpoint("Videos/ActiveEncodings")?;
         url.query_pairs_mut()
-            .append_pair("DeviceId", device_id)
+            .append_pair("DeviceId", self.device_id())
             .append_pair("PlaySessionId", play_session_id);
         self.send_response(Method::DELETE, url, Some(token), None, false, None, true)
             .await?;
@@ -712,12 +773,7 @@ impl JellyfinClient {
         if let Some(accept) = accept {
             request = request.header(ACCEPT, accept);
         }
-        if authenticate {
-            request = request.header(AUTHORIZATION, self.authorization_header());
-        }
-        if let Some(token) = token {
-            request = request.header(TOKEN_HEADER, token);
-        }
+        request = request.header(AUTHORIZATION, self.identity.authorization(token)?);
         if let Some(body) = body {
             request = request.json(&body);
         }
@@ -901,7 +957,9 @@ fn safe_segment<'a>(value: &'a str, label: &str) -> AppResult<&'a str> {
 }
 
 fn network_error(error: reqwest::Error) -> AppError {
-    if error.is_timeout() {
+    if let Some(refused) = crate::outbound::refusal(&error) {
+        refused
+    } else if error.is_timeout() {
         AppError::media_server_unreachable("The Jellyfin server did not answer in time.")
     } else if error.is_connect() {
         AppError::media_server_unreachable(
@@ -920,7 +978,7 @@ fn network_error(error: reqwest::Error) -> AppError {
 /// only when it does not.
 fn marquee_device_profile() -> Value {
     json!({
-        "Name": "Marquee Desktop",
+        "Name": "Marquee Self-Hosted",
         "MaxStreamingBitrate": 8_000_000,
         "MaxStaticBitrate": 20_000_000,
         "DirectPlayProfiles": [
@@ -1083,9 +1141,57 @@ mod tests {
     use crate::jellyfin::mock::{MockJellyfin, Reply};
 
     fn client(server: &MockJellyfin) -> JellyfinClient {
-        JellyfinClient::new(server.base_url().clone(), "0.1.0")
+        JellyfinClient::new(server.base_url().clone(), &ClientIdentity::for_test())
             .expect("client")
             .for_server("jf_test")
+    }
+
+    #[test]
+    fn identity_differs_per_tenant_and_server_and_is_stable() {
+        let identity =
+            |tenant, url| ClientIdentity::derive("0.1.0", tenant, url).expect("identity");
+        let first = identity(1, "https://jellyfin.example");
+        assert_eq!(first, identity(1, "https://jellyfin.example"));
+        assert_ne!(first, identity(2, "https://jellyfin.example"));
+        assert_ne!(first, identity(1, "http://192.168.1.50:8096"));
+        assert!(!first.device_id().contains("jellyfin.example"));
+    }
+
+    #[test]
+    fn a_token_cannot_break_out_of_the_authorization_header() {
+        let identity = ClientIdentity::for_test();
+        for token in [
+            "a\", DeviceId=\"x",
+            "abc\r\nX-Injected: 1",
+            "abc\ndef",
+            "abc,def",
+            "abc\"def",
+            "abc def",
+            "abc\u{7f}def",
+        ] {
+            assert!(
+                identity.authorization(Some(token)).is_err(),
+                "{token:?} must be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn a_hex_token_is_sent_unchanged() {
+        let identity = ClientIdentity::for_test();
+        let hex = "0123456789abcdef0123456789ABCDEF";
+        let value = identity.authorization(Some(hex)).expect("hex token");
+        assert!(value.ends_with(&format!(", Token=\"{hex}\"")), "{value}");
+        let base64ish = "ab+cd/ef==";
+        let value = identity
+            .authorization(Some(base64ish))
+            .expect("base64 token");
+        assert!(
+            value.ends_with(&format!(", Token=\"{base64ish}\"")),
+            "{value}"
+        );
+        let none = identity.authorization(None).expect("no token");
+        assert!(!none.contains("Token="), "{none}");
     }
 
     fn query_param(query: &str, name: &str) -> Option<String> {
@@ -1211,10 +1317,7 @@ mod tests {
             .into_iter()
             .find(|request| request.path.starts_with("/Users/user-1/Items?"))
             .expect("items request");
-        assert_eq!(
-            item_request.headers.get("x-emby-token").map(String::as_str),
-            Some("tok")
-        );
+        assert_eq!(item_request.jellyfin_token(), Some("tok"));
         assert!(!item_request.path.contains("tok"));
     }
 
@@ -1251,10 +1354,7 @@ mod tests {
         assert_eq!(requests[0].path, "/Sessions/Playing/Progress");
         assert_eq!(requests[1].path, "/Sessions/Playing/Stopped");
         for request in &requests {
-            assert_eq!(
-                request.headers.get("x-emby-token").map(String::as_str),
-                Some("tok-secret-123")
-            );
+            assert_eq!(request.jellyfin_token(), Some("tok-secret-123"));
             assert!(!request.path.contains("tok-secret-123"));
             assert!(request.body.contains("\"ItemId\":\"movie-1\""));
             assert!(request.body.contains("\"MediaSourceId\":\"source-1\""));
@@ -1288,10 +1388,7 @@ mod tests {
         assert!(request
             .body
             .contains("\"PlaySessionId\":\"play-session-1\""));
-        assert_eq!(
-            request.headers.get("x-emby-token").map(String::as_str),
-            Some("tok-secret-123")
-        );
+        assert_eq!(request.jellyfin_token(), Some("tok-secret-123"));
         assert!(!request.path.contains("tok-secret-123"));
     }
 
@@ -1301,7 +1398,7 @@ mod tests {
             "Id":"source-1",
             "Container":"mkv",
             "SupportsTranscoding":true,
-            "TranscodingUrl":"/Videos/movie-1/master.m3u8?MediaSourceId=source-1&DeviceId=marquee-desktop&VideoCodec=h264&AudioCodec=aac&VideoBitrate=8000000&AudioBitrate=128000&PlaySessionId=abcdef0123456789abcdef0123456789&ApiKey=server-token&SegmentContainer=ts&MinSegments=1&BreakOnNonKeyFrames=true&RequireAvc=false&EnableAudioVbrEncoding=true&TranscodeReasons=ContainerNotSupported"
+            "TranscodingUrl":"/Videos/movie-1/master.m3u8?MediaSourceId=source-1&DeviceId=marquee-test-device&VideoCodec=h264&AudioCodec=aac&VideoBitrate=8000000&AudioBitrate=128000&PlaySessionId=abcdef0123456789abcdef0123456789&ApiKey=server-token&SegmentContainer=ts&MinSegments=1&BreakOnNonKeyFrames=true&RequireAvc=false&EnableAudioVbrEncoding=true&TranscodeReasons=ContainerNotSupported"
         }]
     }"#;
 
@@ -1337,10 +1434,7 @@ mod tests {
         let request = server.requests().pop().expect("playback info request");
         assert_eq!(request.method, "POST");
         assert!(request.path.starts_with("/Items/movie-1/PlaybackInfo"));
-        assert_eq!(
-            request.headers.get("x-emby-token").map(String::as_str),
-            Some("tok-secret-123")
-        );
+        assert_eq!(request.jellyfin_token(), Some("tok-secret-123"));
         assert!(!request.path.contains("tok-secret-123"));
         assert!(!request.body.contains("tok-secret-123"));
         let body: serde_json::Value = serde_json::from_str(&request.body).expect("json body");
@@ -1390,25 +1484,21 @@ mod tests {
             }
         });
         client(&server)
-            .stop_transcode(
-                "tok-secret-123",
-                DEVICE_ID,
-                "abcdef0123456789abcdef0123456789",
-            )
+            .stop_transcode("tok-secret-123", "abcdef0123456789abcdef0123456789")
             .await
             .expect("404 is stopped");
         let request = server.requests().pop().expect("stop request");
         assert_eq!(request.method, "DELETE");
         let query = request.path.split_once('?').expect("query").1;
-        assert_eq!(query_param(query, "DeviceId").as_deref(), Some(DEVICE_ID));
+        assert_eq!(
+            query_param(query, "DeviceId").as_deref(),
+            Some(TEST_DEVICE_ID)
+        );
         assert_eq!(
             query_param(query, "PlaySessionId").as_deref(),
             Some("abcdef0123456789abcdef0123456789")
         );
-        assert_eq!(
-            request.headers.get("x-emby-token").map(String::as_str),
-            Some("tok-secret-123")
-        );
+        assert_eq!(request.jellyfin_token(), Some("tok-secret-123"));
         assert!(!request.path.contains("tok-secret-123"));
     }
 
@@ -1488,12 +1578,16 @@ mod tests {
     }
 
     impl JellyfinSessionStore for RecordingStore {
-        fn find_server(&self, base_url: &str, user_id: &str) -> AppResult<Option<String>> {
+        fn find_server(
+            &self,
+            base_url: &str,
+            user_id: &str,
+        ) -> AppResult<Option<MediaServerRecord>> {
             let servers = self.servers.lock().expect("server log");
             Ok(servers
                 .iter()
                 .find(|row| row.base_url == base_url && row.user_id == user_id)
-                .map(|row| row.name.clone()))
+                .cloned())
         }
 
         fn write_token(&self, server_id: &str, token: &str) -> AppResult<()> {
@@ -1539,7 +1633,7 @@ mod tests {
     /// `Authenticated` in this body, never `AccessToken` or `User`.
     fn quick_connect_result(secret: &str, code: &str, authenticated: bool) -> String {
         format!(
-            r#"{{"Secret":"{secret}","Code":"{code}","DateAdded":"2026-12-06T10:00:00.0000000Z","DeviceId":"marquee-desktop","DeviceName":"Marquee Desktop","AppName":"Marquee","AppVersion":"0.1.0","Authenticated":{authenticated}}}"#
+            r#"{{"Secret":"{secret}","Code":"{code}","DateAdded":"2026-12-06T10:00:00.0000000Z","DeviceId":"marquee-test-device","DeviceName":"Marquee Desktop","AppName":"Marquee","AppVersion":"0.1.0","Authenticated":{authenticated}}}"#
         )
     }
 
@@ -1587,12 +1681,17 @@ mod tests {
                 "test-owner",
                 &quick_connect_url(&server),
                 &quick_connect_public(),
+                &ClientIdentity::for_test(),
                 initiate,
             )
             .expect("start");
         assert_eq!(started.code, "ABC123");
         assert_eq!(started.handle.len(), 32);
         assert_eq!(started.server_name, "Living Room");
+        assert_eq!(
+            started.approve_url,
+            format!("{}web/#/quickconnect", server.base_url())
+        );
         assert_eq!(started.version, "10.10.7");
         let started_debug = format!("{started:?}");
         assert!(started_debug.contains("[redacted]"));
@@ -1601,7 +1700,7 @@ mod tests {
 
         for _ in 0..2 {
             let outcome = service
-                .poll_quick_connect("test-owner", &started.handle, "0.1.0", store.clone())
+                .poll_quick_connect("test-owner", &started.handle, store.clone())
                 .await
                 .expect("waiting poll");
             assert!(matches!(outcome, JellyfinQuickConnectPoll::Waiting));
@@ -1610,7 +1709,7 @@ mod tests {
         assert_eq!(auth_calls.load(Ordering::Relaxed), 0);
         assert!(store.tokens.lock().expect("tokens").is_empty());
         let outcome = service
-            .poll_quick_connect("test-owner", &started.handle, "0.1.0", store.clone())
+            .poll_quick_connect("test-owner", &started.handle, store.clone())
             .await
             .expect("approved poll");
         let JellyfinQuickConnectPoll::Approved { server: summary } = outcome else {
@@ -1641,7 +1740,7 @@ mod tests {
             .expect("connect request");
         assert!(connect.path.contains("secret=secret-qc-123"));
         assert!(!connect.path.contains("tok-qc-456"));
-        assert!(!connect.headers.contains_key("x-emby-token"));
+        assert_eq!(connect.jellyfin_token(), None);
         let exchange = requests
             .iter()
             .find(|request| request.path == "/Users/AuthenticateWithQuickConnect")
@@ -1673,6 +1772,7 @@ mod tests {
                 "test-owner",
                 &quick_connect_url(&server),
                 &quick_connect_public(),
+                &ClientIdentity::for_test(),
                 initiate,
             )
             .expect("start");
@@ -1680,7 +1780,7 @@ mod tests {
 
         service.expire_quick_connect(&started.handle);
         let outcome = service
-            .poll_quick_connect("test-owner", &started.handle, "0.1.0", store.clone())
+            .poll_quick_connect("test-owner", &started.handle, store.clone())
             .await
             .expect("expired poll");
         assert!(matches!(outcome, JellyfinQuickConnectPoll::Expired));
@@ -1688,7 +1788,7 @@ mod tests {
         assert!(store.tokens.lock().expect("tokens").is_empty());
 
         let error = service
-            .poll_quick_connect("test-owner", &started.handle, "0.1.0", store.clone())
+            .poll_quick_connect("test-owner", &started.handle, store.clone())
             .await
             .expect_err("replayed handle");
         assert_eq!(error.code, ErrorCode::NotFound);
@@ -1724,16 +1824,17 @@ mod tests {
                 "test-owner",
                 &quick_connect_url(&server),
                 &quick_connect_public(),
+                &ClientIdentity::for_test(),
                 initiate,
             )
             .expect("start");
 
         service
-            .cancel_quick_connect("test-owner", &started.handle, "0.1.0")
+            .cancel_quick_connect("test-owner", &started.handle)
             .await
             .expect("cancel");
         let error = service
-            .poll_quick_connect("test-owner", &started.handle, "0.1.0", store.clone())
+            .poll_quick_connect("test-owner", &started.handle, store.clone())
             .await
             .expect_err("late approval");
         assert_eq!(error.code, ErrorCode::NotFound);
@@ -1759,7 +1860,7 @@ mod tests {
         let service = JellyfinService::new();
         let store = Arc::new(RecordingStore::default());
         let unknown = service
-            .poll_quick_connect("test-owner", "not-a-hex-handle", "0.1.0", store.clone())
+            .poll_quick_connect("test-owner", "not-a-hex-handle", store.clone())
             .await
             .expect_err("unknown handle");
         assert_eq!(unknown.code, ErrorCode::NotFound);
@@ -1773,11 +1874,12 @@ mod tests {
                 "test-owner",
                 &quick_connect_url(&server),
                 &quick_connect_public(),
+                &ClientIdentity::for_test(),
                 initiate,
             )
             .expect("start");
         let approved = service
-            .poll_quick_connect("test-owner", &started.handle, "0.1.0", store.clone())
+            .poll_quick_connect("test-owner", &started.handle, store.clone())
             .await
             .expect("approved");
         assert!(matches!(
@@ -1785,7 +1887,7 @@ mod tests {
             JellyfinQuickConnectPoll::Approved { .. }
         ));
         let reused = service
-            .poll_quick_connect("test-owner", &started.handle, "0.1.0", store.clone())
+            .poll_quick_connect("test-owner", &started.handle, store.clone())
             .await
             .expect_err("reused handle");
         assert_eq!(reused.code, ErrorCode::NotFound);
@@ -1816,29 +1918,30 @@ mod tests {
                 "owner-a",
                 &quick_connect_url(&server),
                 &quick_connect_public(),
+                &ClientIdentity::for_test(),
                 initiate,
             )
             .expect("start");
 
         let foreign_poll = service
-            .poll_quick_connect("owner-b", &started.handle, "0.1.0", store.clone())
+            .poll_quick_connect("owner-b", &started.handle, store.clone())
             .await
             .expect_err("another owner must not poll");
         assert_eq!(foreign_poll.code, ErrorCode::NotFound);
         let foreign_cancel = service
-            .cancel_quick_connect("owner-b", &started.handle, "0.1.0")
+            .cancel_quick_connect("owner-b", &started.handle)
             .await
             .expect_err("another owner must not cancel");
         assert_eq!(foreign_cancel.code, ErrorCode::NotFound);
         assert_eq!(service.pending_quick_connect_count(), 1);
 
         let own_poll = service
-            .poll_quick_connect("owner-a", &started.handle, "0.1.0", store.clone())
+            .poll_quick_connect("owner-a", &started.handle, store.clone())
             .await
             .expect("own poll still works");
         assert!(matches!(own_poll, JellyfinQuickConnectPoll::Waiting));
         service
-            .cancel_quick_connect("owner-a", &started.handle, "0.1.0")
+            .cancel_quick_connect("owner-a", &started.handle)
             .await
             .expect("own cancel still works");
         assert_eq!(service.pending_quick_connect_count(), 0);
@@ -1859,6 +1962,42 @@ mod tests {
         assert!(!error.message.contains("secret-qc-123"));
         assert!(!error.message.contains("tok-raw-body"));
         assert!(!error.message.contains("detail"));
+    }
+
+    #[test]
+    fn signing_in_again_replaces_the_revoked_token() {
+        let store = RecordingStore::default();
+        let sign_in = |token: &str| {
+            crate::jellyfin::service::complete_jellyfin_sign_in(
+                &store,
+                AuthSession {
+                    user_id: "user-1".to_string(),
+                    user_name: "alex".to_string(),
+                    server_id: None,
+                    token: token.to_string(),
+                },
+                crate::jellyfin::service::JellyfinSignInContext {
+                    base_url: "https://jellyfin.example",
+                    server_name: "Living Room",
+                    version: "10.11.11",
+                    requested_name: None,
+                },
+            )
+            .expect("sign in")
+        };
+        let first = sign_in("tok-old");
+        let second = sign_in("tok-new");
+        assert_eq!(first.id, second.id);
+        assert_eq!(store.servers.lock().expect("servers").len(), 1);
+        assert_eq!(
+            store
+                .tokens
+                .lock()
+                .expect("tokens")
+                .get(&first.id)
+                .map(String::as_str),
+            Some("tok-new")
+        );
     }
 
     #[tokio::test]
@@ -1886,11 +2025,12 @@ mod tests {
                 "test-owner",
                 &quick_connect_url(&server),
                 &quick_connect_public(),
+                &ClientIdentity::for_test(),
                 initiate,
             )
             .expect("start");
         let error = service
-            .poll_quick_connect("test-owner", &started.handle, "0.1.0", store.clone())
+            .poll_quick_connect("test-owner", &started.handle, store.clone())
             .await
             .expect_err("404 from the server");
         assert_eq!(error.code, ErrorCode::NotFound);
@@ -1936,7 +2076,7 @@ mod tests {
 
         let allowed = normalize_server_url(raw_url, true).expect("granted");
         assert_eq!(allowed.display, raw_url.trim_end_matches('/'));
-        let initiate = JellyfinClient::new(allowed.url, "0.1.0")
+        let initiate = JellyfinClient::new(allowed.url, &ClientIdentity::for_test())
             .expect("client")
             .quick_connect_initiate()
             .await

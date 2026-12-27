@@ -41,6 +41,22 @@ pub fn decrypt(stored: &str) -> Result<String, String> {
     decrypt_with_key(&key, stored)
 }
 
+/// A stable identifier for `parts`, unique to this install. It is one-way, so
+/// it can be sent to another service without revealing the key or the parts.
+pub fn derive_identifier(domain: &str, parts: &[&str]) -> Result<String, String> {
+    let key = app_key()?;
+    let mut mac = HmacSha256::new_from_slice(&key).expect("hmac accepts any key length");
+    for part in std::iter::once(&domain).chain(parts) {
+        mac.update(&(part.len() as u64).to_be_bytes());
+        mac.update(part.as_bytes());
+    }
+    let digest = mac.finalize().into_bytes();
+    Ok(digest[..16]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect())
+}
+
 fn derive_app_key(secret: &str) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hasher.update(b"marquee-self-hosted-app-key-v1");

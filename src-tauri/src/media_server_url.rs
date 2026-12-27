@@ -1,8 +1,7 @@
-use std::net::IpAddr;
-
 use url::Url;
 
 use crate::error::{AppError, AppResult};
+use crate::outbound::is_private_host;
 
 #[derive(Debug, Clone)]
 pub struct NormalizedServerUrl {
@@ -125,68 +124,6 @@ pub fn normalize_media_server_url(
         is_private: private,
         insecure_http,
     })
-}
-
-/// True for loopback, RFC 1918, link-local, CGNAT, documentation, multicast
-/// and local DNS names. Marquee does not resolve DNS here; the string policy
-/// stops a literal private address and the common LAN name shapes before any
-/// request is sent. Public DNS names remain allowed.
-pub fn is_private_host(host: &str) -> bool {
-    let value = host.trim().trim_end_matches('.').to_ascii_lowercase();
-    if value.is_empty() {
-        return true;
-    }
-    if let Ok(address) = value.parse::<IpAddr>() {
-        return is_private_ip(address);
-    }
-    if value == "localhost" || value.ends_with(".localhost") {
-        return true;
-    }
-    if !value.contains('.') {
-        return true;
-    }
-    [
-        ".local",
-        ".lan",
-        ".internal",
-        ".localdomain",
-        ".home.arpa",
-        ".home",
-        ".intranet",
-        ".plex.direct",
-    ]
-    .iter()
-    .any(|suffix| value.ends_with(suffix))
-}
-
-fn is_private_ip(address: IpAddr) -> bool {
-    match address {
-        IpAddr::V4(ip) => {
-            let octets = ip.octets();
-            ip.is_private()
-                || ip.is_loopback()
-                || ip.is_link_local()
-                || ip.is_unspecified()
-                || ip.is_multicast()
-                || ip.is_broadcast()
-                || octets[0] == 0
-                || octets[0] >= 240
-                || (octets[0] == 100 && (64..=127).contains(&octets[1]))
-                || (octets[0] == 192 && octets[1] == 0 && octets[2] == 0)
-                || (octets[0] == 198 && (octets[1] == 18 || octets[1] == 19))
-                || (octets[0] == 198 && octets[1] == 51 && octets[2] == 100)
-                || (octets[0] == 203 && octets[1] == 0 && octets[2] == 113)
-        }
-        IpAddr::V6(ip) => {
-            let segments = ip.segments();
-            ip.is_loopback()
-                || ip.is_unspecified()
-                || ip.is_multicast()
-                || (segments[0] & 0xfe00) == 0xfc00
-                || (segments[0] & 0xffc0) == 0xfe80
-                || (segments[0] == 0x2001 && segments[1] == 0x0db8)
-        }
-    }
 }
 
 #[cfg(test)]

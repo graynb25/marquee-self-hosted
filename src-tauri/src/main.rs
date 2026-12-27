@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use marquee_self_hosted_lib::db::Db;
 use marquee_self_hosted_lib::image_cache::ImageCache;
+use marquee_self_hosted_lib::outbound::{self, OutboundPolicy};
 use marquee_self_hosted_lib::profiling::{self, Profiler, ProfilingConfig};
 use marquee_self_hosted_lib::security::keyring;
 use marquee_self_hosted_lib::server::config::ServerConfig;
@@ -45,6 +46,13 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    match OutboundPolicy::from_env() {
+        Ok(policy) => outbound::init(policy),
+        Err(message) => {
+            eprintln!("configuration error: {message}");
+            return ExitCode::FAILURE;
+        }
+    }
     let profiler = match profiling_config {
         Ok(Some(profiling_config)) => Some(Arc::new(Profiler::new(profiling_config))),
         Ok(None) => None,

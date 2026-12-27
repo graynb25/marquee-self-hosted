@@ -1,0 +1,10 @@
+disallowed-methods = [
+    { path = "reqwest::Client::builder", reason = "build clients in outbound.rs so the outbound policy applies" },
+    { path = "reqwest::Client::new", reason = "build clients in outbound.rs so the outbound policy applies" },
+    { path = "reqwest::ClientBuilder::new", reason = "build clients in outbound.rs so the outbound policy applies" },
+    { path = "reqwest::get", reason = "build clients in outbound.rs so the outbound policy applies" },
+    { path = "reqwest::blocking::Client::builder", reason = "build clients in outbound.rs so the outbound policy applies" },
+    { path = "reqwest::blocking::Client::new", reason = "build clients in outbound.rs so the outbound policy applies" },
+    { path = "reqwest::blocking::ClientBuilder::new", reason = "build clients in outbound.rs so the outbound policy applies" },
+    { path = "reqwest::blocking::get", reason = "build clients in outbound.rs so the outbound policy applies" },
+]

@@ -7,7 +7,7 @@ use serde_json::Value;
 
 use crate::error::{AppError, AppResult};
 use crate::ext::MAX_EPISODE_NUMBER;
-use crate::media_server_url::is_private_host;
+use crate::outbound::is_private_host;
 
 /// Total budget for one streams query across every addon. Single addon
 /// requests share the same per request timeout.
@@ -229,7 +229,7 @@ fn streams_network_error(error: reqwest::Error) -> AppError {
 /// Build a shared HTTP client for stream queries: 8 seconds per request and
 /// no redirects.
 pub fn streams_client(version: &str) -> AppResult<Client> {
-    Client::builder()
+    crate::outbound::public()
         .user_agent(format!("Marquee/{version}"))
         .timeout(Duration::from_secs(STREAMS_TIMEOUT_SECS))
         .connect_timeout(Duration::from_secs(5))

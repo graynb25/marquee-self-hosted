@@ -1,3 +1,5 @@
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
+
 pub mod anilist;
 pub mod availability;
 pub mod browse;
@@ -11,6 +13,7 @@ pub mod ext;
 pub mod image_cache;
 pub mod jellyfin;
 pub mod media_server_url;
+pub mod outbound;
 pub mod player;
 pub mod plex;
 pub mod profiling;

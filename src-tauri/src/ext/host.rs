@@ -562,7 +562,7 @@ impl HostContext {
                 "The extension deadline expired.",
             ));
         }
-        let client = reqwest::blocking::Client::builder()
+        let client = crate::outbound::public_blocking()
             .timeout(remaining)
             .redirect(redirect_policy)
             .build()
