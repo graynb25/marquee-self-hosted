@@ -59,7 +59,8 @@ The front proxy is not shipped in this repository. The operator supplies it.
 - `FRONT_PROXY_SHARED_SECRET` and `APP_SECRET_KEY` are deployment input from
   the environment. A missing proof secret rejects every request; a missing
   deployment key makes encrypted secret reads and writes fail.
-- TMDB keys are per user and stored encrypted under that user's scope.
+- TMDB keys are stored encrypted, per user or, when the owner saves one for
+  everyone, for the whole server. Only the owner can change the shared key.
 - Jellyfin, Plex and Stremio credentials are encrypted and namespaced by
   tenant. A credential stored for one tenant cannot be read, replaced or
   cleared through another tenant's request, even if a caller guesses an id.

@@ -12,7 +12,7 @@ Status: v0.1.0 is released and tagged `v0.1.0`, with a `linux-amd64` image asset
 - Set the required `APP_SECRET_KEY` and `FRONT_PROXY_SHARED_SECRET` from the host environment or an untracked env file. Names only go in tracked files, never values.
 - Put one trusted front proxy in front of the app. It does sign in and injects `Remote-User` plus the proof header. That proxy is not shipped in this repo; you supply it.
 - Mount a `/data` volume. It holds `marquee.db` and the encrypted secret store (`marquee-secret-store.json`). Back it up as one unit.
-- Each user sets their own TMDB key in Settings. TMDB keys are per-user, not deployment secrets.
+- Set one TMDB key for everyone: the owner saves it in Settings, or the host sets `MARQUEE_TMDB_API_KEY`. Anyone can use their own key instead.
 - Keep the app on an internal network only and do not publish the app port. `compose.example.yaml` has no `ports` section for the app on purpose; the front proxy joins the same internal network as the only path in.
 
 The v0.1.0 release carries a `linux-amd64` image tar. The compose smoke used a proxy stand-in (a curl container on the same internal network), not a real front proxy, and only `linux/amd64` was built and run. See [docs/CONTAINER-PACKAGING.md](docs/CONTAINER-PACKAGING.md) for build stages, environment variables and the smoke limits.

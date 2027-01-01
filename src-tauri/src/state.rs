@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use crate::db::Db;
+use crate::domain::TmdbKeyStatus;
 use crate::error::AppResult;
 use crate::ext::pstream_proxy::PstreamProxy;
 use crate::ext::service::ExtensionService;
@@ -8,7 +9,7 @@ use crate::image_cache::ImageCache;
 use crate::jellyfin::service::JellyfinService;
 use crate::plex::service::PlexService;
 use crate::proxy::ProxyManager;
-use crate::security::keyring::{read_tmdb_key, read_tmdb_key_for_subject, Credential, KeyKind};
+use crate::security::keyring::{resolve_tmdb_keys, Credential, TmdbKeys};
 use crate::server::native_player::NativePlayback;
 use crate::stremio::service::StremioService;
 use crate::tmdb::service::TmdbService;
@@ -16,6 +17,7 @@ use crate::tmdb::service::TmdbService;
 pub struct AppState {
     pub db: Db,
     pub tmdb: TmdbService,
+    host_tmdb_key: Option<Credential>,
     pub jellyfin: JellyfinService,
     pub plex: PlexService,
     pub extensions: ExtensionService,
@@ -30,35 +32,15 @@ pub struct AppState {
 
 impl AppState {
     pub fn new(db: Db, images: ImageCache, version: &'static str) -> AppResult<Self> {
-        let credential = match read_tmdb_key() {
-            Ok(Some(raw)) => match Credential::from_key(&raw) {
-                Ok(credential) => Some(credential),
-                Err(error) => {
-                    tracing::warn!(
-                        code = error.code.as_str(),
-                        "stored TMDB key is not usable; starting in demo mode"
-                    );
-                    None
-                }
-            },
-            Ok(None) => None,
-            Err(error) => {
-                tracing::warn!(
-                    code = error.code.as_str(),
-                    "Secret store is unavailable; starting in demo mode"
-                );
-                None
-            }
-        };
-
         db.with_conn(|conn| crate::ext::builtin::install(conn))?;
         // Packages the owner added before instance-wide sharing existed reach
         // every tenant here, disabled for anyone who did not have them yet.
         db.with_conn(|conn| crate::db::scoped::share_owner_packs(conn, None))?;
-        let tmdb = TmdbService::new(db.clone(), version, credential)?;
+        let tmdb = TmdbService::new(db.clone(), version, None)?;
         Ok(Self {
             db: db.clone(),
             tmdb,
+            host_tmdb_key: None,
             jellyfin: JellyfinService::new(),
             plex: PlexService::new(),
             extensions: ExtensionService::new(db.clone()),
@@ -76,44 +58,30 @@ impl AppState {
         })
     }
 
-    pub fn demo_mode(&self) -> bool {
-        !self.tmdb.has_key()
+    pub fn with_host_tmdb_key(mut self, key: Option<Credential>) -> Self {
+        self.extensions.host_tmdb_key = key.clone();
+        self.host_tmdb_key = key;
+        self
     }
 
-    pub fn key_kind(&self) -> KeyKind {
-        self.tmdb.key_kind()
+    fn tmdb_keys(&self, subject: &str) -> AppResult<TmdbKeys> {
+        resolve_tmdb_keys(Some(subject), self.host_tmdb_key.clone())
     }
 
-    /// The caller's TMDB view: the caller's own stored key when one exists,
-    /// otherwise the deployment default this app started with. A key stored
-    /// for one subject is never read for another, so no request can borrow
-    /// another caller's credential.
     pub fn tmdb_for(&self, subject: &str) -> AppResult<TmdbService> {
-        let credential = match read_tmdb_key_for_subject(subject)? {
-            Some(raw) => match Credential::from_key(&raw) {
-                Ok(credential) => Some(credential),
-                Err(error) => {
-                    tracing::warn!(
-                        code = error.code.as_str(),
-                        "stored TMDB key for this subject is not usable"
-                    );
-                    None
-                }
-            },
-            None => self.tmdb.credential(),
-        };
+        let credential = self.tmdb_keys(subject)?.credential();
         Ok(self.tmdb.with_credential(credential))
     }
 
-    pub fn tmdb_key_present(&self, subject: &str) -> bool {
-        self.tmdb_for(subject)
-            .map(|tmdb| tmdb.has_key())
-            .unwrap_or(false)
-    }
-
-    pub fn tmdb_key_kind(&self, subject: &str) -> KeyKind {
-        self.tmdb_for(subject)
-            .map(|tmdb| tmdb.key_kind())
-            .unwrap_or(KeyKind::None)
+    pub fn tmdb_key_status(&self, subject: &str) -> TmdbKeyStatus {
+        self.tmdb_keys(subject)
+            .inspect_err(|error| {
+                tracing::warn!(
+                    code = error.code.as_str(),
+                    "the saved TMDB keys could not be read"
+                )
+            })
+            .map(TmdbKeyStatus::from)
+            .unwrap_or_default()
     }
 }

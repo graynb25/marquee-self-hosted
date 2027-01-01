@@ -25,10 +25,12 @@ import {
   type LibraryStatus,
   type MediaServerSummary,
   type ProgressSummary,
-  type TmdbKeyResult,
+  NO_TMDB_KEY,
+  type TmdbKeyStatus,
 } from "../api";
 import { catalogue } from "../data/catalogue.svelte";
 import { isWebBackend } from "../ipc";
+import type { BrowserTabLink } from "../open-tab";
 import { keyResultAnnouncement } from "../tmdb-key-copy";
 import { demoProfile, episodeKey, resumeSeeds } from "../data/demo";
 import {
@@ -101,6 +103,7 @@ export interface AppNotice {
   title: string;
   body: string;
   tone: "info" | "warning" | "error";
+  link?: BrowserTabLink;
 }
 
 class AppStore {
@@ -122,8 +125,8 @@ class AppStore {
 
   bootstrapState = $state<"idle" | "loading" | "ready" | "error">("idle");
   demo = $state(true);
-  keyPresent = $state(false);
-  keyKind = $state("none");
+  isOwner = $state(false);
+  tmdbKey = $state<TmdbKeyStatus>(NO_TMDB_KEY);
   settings = $state<AppSettings | null>(null);
   appVersion = $state(__APP_VERSION__);
   schemaVersion = $state(0);
@@ -499,12 +502,11 @@ class AppStore {
     );
   }
 
-  applyKeyResult(result: TmdbKeyResult): void {
-    this.keyPresent = result.keyPresent;
-    this.keyKind = result.keyKind;
+  applyKeyResult(result: TmdbKeyStatus): void {
+    this.tmdbKey = result;
     this.demoOverride = false;
     setDemoCatalogueOverride(false);
-    this.demo = result.demoMode;
+    this.demo = result.source === null;
     this.syncLibraryMode();
     this.catalogueEpoch += 1;
     catalogue.reset();
@@ -524,7 +526,7 @@ class AppStore {
   }
 
   useLiveCatalogue(): void {
-    if (!this.keyPresent) return;
+    if (this.tmdbKey.source === null) return;
     this.demoOverride = false;
     setDemoCatalogueOverride(false);
     this.demo = false;
@@ -833,8 +835,8 @@ class AppStore {
     this.schemaVersion = payload.schemaVersion;
     this.demo = this.demoOverride ? true : payload.demoMode;
     setDemoCatalogueOverride(this.demoOverride);
-    this.keyPresent = payload.tmdbKeyPresent;
-    this.keyKind = payload.tmdbKeyKind;
+    this.isOwner = payload.isOwner;
+    this.tmdbKey = payload.tmdbKey;
     this.region = payload.region;
     this.language = payload.language;
     this.defaultQuality = payload.settings.defaultQuality;

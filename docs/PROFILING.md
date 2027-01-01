@@ -36,7 +36,7 @@ All metrics are kept in memory and reset when the server restarts.
 | `marquee_extension_fetch_bytes_total`      | `extension`                  | Bytes those fetches returned.                                                                                                                                |
 | `marquee_upstream_duration_seconds`        | `service`, `outcome`         | Upstream call time. `service` is `tmdb`, `anilist`, `stremio_manifest`, `stremio_streams`, `stremio_meta` or `extension_stream`.                             |
 | `marquee_upstream_rate_limit_wait_seconds` | `service`                    | Time spent in the local TMDB or AniList rate limiter.                                                                                                        |
-| `marquee_cache_lookups_total`              | `cache`, `kind`, `result`    | TMDB metadata cache lookups. `result` is `fresh`, `revalidated`, `stale` or `miss`.                                                                          |
+| `marquee_cache_lookups_total`              | `cache`, `kind`, `result`    | TMDB metadata cache lookups. `result` is `fresh`, `refreshing`, `stale` or `miss`.                                                                           |
 | `marquee_secret_store_read_seconds`        | none                         | One read and decrypt of the secret store file.                                                                                                               |
 
 These are sampled when the page is read:
@@ -126,7 +126,7 @@ histogram_quantile(0.95, sum by (le, command) (rate(marquee_invoke_duration_seco
 rate(marquee_http_response_bytes_total{route="/extension-stream/{entry_id}"}[1m])
 
 # TMDB cache hit ratio
-sum(rate(marquee_cache_lookups_total{result=~"fresh|revalidated"}[15m]))
+sum(rate(marquee_cache_lookups_total{result=~"fresh|refreshing"}[15m]))
   / sum(rate(marquee_cache_lookups_total[15m]))
 
 # Share of database time spent waiting for the connection

@@ -31,6 +31,7 @@
   import { router } from "../router.svelte";
   import { app } from "../state/app.svelte";
   import { hasBackend, isTauri } from "../ipc";
+  import { browserTabRequestedNotice } from "../open-tab";
   import { openPstreamExternalUrl } from "../pstream";
   import DataNotice from "./DataNotice.svelte";
   import Icon from "./Icon.svelte";
@@ -697,8 +698,8 @@
       });
       app.showNotice({
         tone: "info",
-        title: "Source link opened",
-        body: `Your browser is opening ${opened.displayHost}.`,
+        title: "Source link requested",
+        ...browserTabRequestedNotice(opened.displayHost, opened.url),
       });
     } catch (caught) {
       app.showNotice({

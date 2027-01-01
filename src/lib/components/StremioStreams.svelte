@@ -8,6 +8,7 @@
     type StremioStreamsResult,
   } from "../api";
   import { watchPath } from "../player/sources";
+  import { browserTabRequestedNotice } from "../open-tab";
   import { router } from "../router.svelte";
   import { app } from "../state/app.svelte";
   import {
@@ -96,8 +97,8 @@
       const opened = await openStremioExternalUrl(item.addonId, raw);
       app.showNotice({
         tone: "info",
-        title: "Addon link opened",
-        body: `Your browser is opening ${opened.displayHost}.`,
+        title: "Addon link requested",
+        ...browserTabRequestedNotice(opened.displayHost, opened.url),
       });
     } catch (caught) {
       app.showNotice({

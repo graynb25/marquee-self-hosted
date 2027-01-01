@@ -14,8 +14,6 @@ use crate::tmdb::normalize::{
     NormalizedDetail, NormalizedEpisode, NormalizedOffer, NormalizedSeasonDetail, NormalizedTitle,
 };
 
-pub const DETAIL_TTL_SECS: i64 = 24 * 60 * 60;
-
 type OfferSummaryMap = HashMap<i64, (Vec<String>, Vec<AvailabilityDto>)>;
 
 struct TitleRecord {
@@ -809,9 +807,6 @@ pub(crate) fn load_detail_metadata(
     let recommendations =
         load_recommendations_metadata(conn, &metadata.recommendations, &settings.region)?;
 
-    let now = now_secs();
-    let stale = now.saturating_sub(fetched_at) > DETAIL_TTL_SECS;
-
     Ok(Some(TitleDetail {
         title: summary,
         original_title,
@@ -824,7 +819,7 @@ pub(crate) fn load_detail_metadata(
         recommendations,
         library: None,
         next_up: None,
-        stale,
+        stale: false,
         last_checked_at: Some(fetched_at),
         demo: false,
     }))

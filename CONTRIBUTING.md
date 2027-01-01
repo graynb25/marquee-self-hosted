@@ -81,9 +81,13 @@ whole, so use disk encryption on the host.
 
 ## TMDB keys
 
-TMDB keys are per user, not deployment secrets. Each user sets their own key in
-Settings, and it is stored encrypted in that user's scope. The demo catalogue
-works without one.
+Each user can save their own TMDB key in Settings. A deployment can also offer
+one shared key: the owner saves an optional server key in Settings, or the host
+sets `MARQUEE_TMDB_API_KEY`. Requests use the first key that exists in this
+order: the user's own key, then the owner's saved server key, then the host key.
+A saved key that cannot be used does not fall through to the next one. Saved
+keys are stored encrypted in the secret store; the host key comes from the
+host environment. The demo catalogue works without a key.
 
 ## Checks
 

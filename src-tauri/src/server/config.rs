@@ -2,6 +2,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use super::front_proxy::FrontProxyConfig;
+use crate::security::keyring::{Credential, HOST_TMDB_KEY_ENV};
 use crate::storage_crypto::APP_SECRET_KEY_ENV;
 
 pub const BIND_ADDR_ENV: &str = "MARQUEE_BIND_ADDR";
@@ -18,6 +19,7 @@ pub struct ServerConfig {
     pub secret_store_path: PathBuf,
     pub front_proxy: FrontProxyConfig,
     pub app_secret_key_present: bool,
+    pub host_tmdb_key: Option<Credential>,
 }
 
 impl ServerConfig {
@@ -42,6 +44,7 @@ impl ServerConfig {
             dist_dir,
             front_proxy: FrontProxyConfig::from_env(),
             app_secret_key_present,
+            host_tmdb_key: parse_host_tmdb_key(&env_or_default(HOST_TMDB_KEY_ENV, ""))?,
         })
     }
 }
@@ -49,6 +52,15 @@ impl ServerConfig {
 /// The deployment data directory. The server and the local console share it.
 pub fn data_dir_from_env() -> PathBuf {
     PathBuf::from(env_or_default(DATA_DIR_ENV, "data"))
+}
+
+fn parse_host_tmdb_key(key: &str) -> Result<Option<Credential>, String> {
+    if key.is_empty() {
+        return Ok(None);
+    }
+    Credential::from_key(key)
+        .map(Some)
+        .map_err(|_| format!("{HOST_TMDB_KEY_ENV} is not a valid TMDB key"))
 }
 
 fn env_or_default(name: &str, default: &str) -> String {
@@ -91,4 +103,18 @@ fn resolve_dist_dir() -> Result<PathBuf, String> {
         }
     }
     Err("dist folder containing index.html was not found; set MARQUEE_DIST_DIR".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_malformed_host_tmdb_key_stops_startup() {
+        assert!(parse_host_tmdb_key("").expect("unset").is_none());
+        assert!(parse_host_tmdb_key("0123456789abcdef")
+            .expect("key")
+            .is_some());
+        assert!(parse_host_tmdb_key("short").is_err());
+    }
 }

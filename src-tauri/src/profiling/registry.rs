@@ -121,7 +121,7 @@ pub static UPSTREAM_RATE_WAIT: Family = Family {
 };
 pub static CACHE_LOOKUPS: Family = Family {
     name: "marquee_cache_lookups_total",
-    help: "Metadata cache lookups, by cache, kind and result (fresh, revalidated, stale, miss).",
+    help: "Metadata cache lookups, by cache, kind and result (fresh, refreshing, stale, miss).",
     kind: Kind::Counter,
     buckets: &[],
 };

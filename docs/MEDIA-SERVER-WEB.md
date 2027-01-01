@@ -29,7 +29,7 @@ Code folder: `REPO_PLACEHOLDER`
 
 Marquee does not try to reproduce a server's login page. A Jellyfin server can use passwords, LDAP, a single sign-on plugin or several at once, and Marquee only needs the access token at the end.
 
-- **Quick Connect is the default.** Marquee shows a code and links to Jellyfin's own Quick Connect page. The user signs in there however that server allows, then approves the code. This works the same on a stock server and on one with single sign-on, where many users have no Jellyfin password. Marquee never sees the password.
+- **Quick Connect is the default.** Connect opens Jellyfin's own Quick Connect page in a new tab with the code filled in. The user signs in there however that server allows, then chooses Authorize. Marquee also shows the code with a link, for a blocked pop-up or a server that lands on its home page after sign-in. It does not depend on a Jellyfin password, which many users of a single sign-on server do not have. Marquee never sees the password.
 - **Username and password is the fallback.** When a server has Quick Connect turned off, the form switches to it.
 - **API keys are not offered.** A Jellyfin API key has administrator access and no user, so it is the wrong credential for one person's library.
 

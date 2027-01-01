@@ -43,6 +43,7 @@
     rememberDetailSelection,
     rememberResumeSource,
   } from "../player/selection-memory";
+  import { browserTabRequestedNotice } from "../open-tab";
   import { router } from "../router.svelte";
   import { app } from "../state/app.svelte";
   import { openOfferTarget } from "../state/offer-actions";
@@ -572,10 +573,15 @@
   async function openSourcePage(): Promise<void> {
     try {
       const result = await playerSourceOpen(detail.id);
+      const notice = browserTabRequestedNotice(
+        result.displayHost,
+        result.url,
+        "The film plays in Marquee.",
+      );
       app.showNotice({
         tone: "info",
         title: "Internet Archive",
-        body: `Your browser is opening ${result.displayHost}. The film plays in Marquee.`,
+        ...notice,
       });
     } catch (error) {
       app.showNotice({

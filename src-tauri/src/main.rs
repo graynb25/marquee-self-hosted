@@ -86,7 +86,7 @@ async fn main() -> ExitCode {
         }
     };
     let state = match AppState::new(db, images, env!("CARGO_PKG_VERSION")) {
-        Ok(state) => state,
+        Ok(state) => state.with_host_tmdb_key(config.host_tmdb_key.clone()),
         Err(error) => {
             eprintln!(
                 "application state could not be built: {}",
@@ -95,6 +95,7 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    tokio::spawn(state.tmdb.clone().delete_old_answers_daily());
     if let Err(error) = state
         .native
         .configure(config.bind_addr, config.data_dir.join("native"))

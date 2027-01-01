@@ -29,7 +29,9 @@ In the SQLite database on the data volume:
 
 In the encrypted secret store on the same volume:
 
-- Each user's TMDB key.
+- Each user's TMDB key, and an optional server-wide TMDB key saved by the
+  owner. A host-wide TMDB key set with `MARQUEE_TMDB_API_KEY` stays in the
+  host environment and is not written to the store by the server.
 - Media server and Stremio credentials, namespaced by tenant.
 
 Shared catalog metadata is not tenant-owned and is stored once for the whole
@@ -39,8 +41,11 @@ deployment. Library, progress, history and credentials are scoped to a tenant.
 
 The server makes requests only for features a user uses:
 
-- TMDB for metadata, artwork, search, discover and watch-provider data, with
-  the user's own key.
+- TMDB for metadata, artwork, search, discover and watch-provider data. The
+  key sent is the first that exists in this order: the user's own key, then an
+  optional server key saved by the owner, then a host key set by the operator
+  with `MARQUEE_TMDB_API_KEY`. A saved key that cannot be used does not fall
+  through to the next one.
 - Jellyfin or Plex on the server a user adds, for library browsing, images,
   playback and progress.
 - Stremio addon and source hosts a user installs, for catalogs and streams.

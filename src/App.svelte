@@ -154,6 +154,7 @@
           title={app.notice.title}
           body={app.notice.body}
           tone={app.notice.tone}
+          link={app.notice.link}
         />
         <button
           class="notice-dismiss"

@@ -54,6 +54,7 @@ The server reads these names. Values are deployment input and are never written 
 | `FRONT_PROXY_SHARED_SECRET` | Shared proof secret exchanged with the front proxy. | None. Without it every request is rejected. |
 | `APP_SECRET_KEY` | Deployment key for encrypted secret storage. | None. Without it encrypted secret writes fail closed. |
 | `MARQUEE_SECRET_STORE_PATH` | Optional override for the secret store file. | `<data folder>/marquee-secret-store.json`. |
+| `MARQUEE_TMDB_API_KEY` | TMDB key for everyone who has not saved their own. A key the owner saves in Settings comes first. | None. A malformed key stops startup. |
 | `RUST_LOG` | Rust log filter for the server runtime. | Optional; the server falls back to `marquee_self_hosted_lib=info`. |
 | `MARQUEE_PROFILING` | Opt-in profiling mode. Its options, including the metrics-only listener `MARQUEE_METRICS_BIND_ADDR`, are in [Profiling](PROFILING.md). | Off. |
 

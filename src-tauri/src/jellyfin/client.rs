@@ -1690,7 +1690,7 @@ mod tests {
         assert_eq!(started.server_name, "Living Room");
         assert_eq!(
             started.approve_url,
-            format!("{}web/#/quickconnect", server.base_url())
+            format!("{}web/#/quickconnect?code=ABC123", server.base_url())
         );
         assert_eq!(started.version, "10.10.7");
         let started_debug = format!("{started:?}");
@@ -1749,6 +1749,39 @@ mod tests {
         assert_eq!(exchange.body, r#"{"Secret":"secret-qc-123"}"#);
         assert!(!exchange.body.contains("tok-qc-456"));
         assert_eq!(service.pending_quick_connect_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_second_quick_connect_start_keeps_the_first_one_alive() {
+        let server = MockJellyfin::start(|_| {
+            Reply::json(200, quick_connect_result("secret", "ABC999", false))
+        });
+        let service = JellyfinService::new();
+        let mut handles = Vec::new();
+        for _ in 0..2 {
+            let initiate = client(&server)
+                .quick_connect_initiate()
+                .await
+                .expect("initiate");
+            let started = service
+                .start_quick_connect(
+                    "test-owner",
+                    &quick_connect_url(&server),
+                    &quick_connect_public(),
+                    &ClientIdentity::for_test(),
+                    initiate,
+                )
+                .expect("start");
+            handles.push(started.handle);
+        }
+        for handle in handles {
+            let store = Arc::new(RecordingStore::default());
+            let outcome = service
+                .poll_quick_connect("test-owner", &handle, store)
+                .await
+                .expect("poll");
+            assert!(matches!(outcome, JellyfinQuickConnectPoll::Waiting));
+        }
     }
 
     #[tokio::test]

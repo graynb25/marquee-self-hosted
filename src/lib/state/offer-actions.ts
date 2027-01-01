@@ -1,9 +1,11 @@
 import {
   describeApiError,
   offerOpen,
+  openExternalUrl,
   type OfferOpenResult,
 } from "../api";
 import { hasBackend } from "../ipc";
+import { browserTabRequestedNotice } from "../open-tab";
 import {
   hostOf,
   isAllowedOfferUrl,
@@ -45,21 +47,8 @@ export async function openOfferTarget(
   }
 
   if (!hasBackend()) {
-    const opened = window.open(target.url, "_blank");
-    if (!opened) {
-      app.showNotice({
-        tone: "warning",
-        title: "The browser blocked the new tab",
-        body: "Allow pop-ups for this site, then choose the link again.",
-      });
-      return;
-    }
-    try {
-      opened.opener = null;
-    } catch {
-      // Cross-origin windows may refuse the assignment; the new tab is open.
-    }
-    announceOpened(target, hostOf(target.url) ?? "the service");
+    openExternalUrl(target.url);
+    announceOpened(target, hostOf(target.url) ?? "the service", target.url);
     return;
   }
 
@@ -80,13 +69,18 @@ export async function openOfferTarget(
     return;
   }
 
-  announceOpened(target, result.displayHost);
+  announceOpened(target, result.displayHost, result.url);
 }
 
-function announceOpened(target: OfferTarget, displayHost: string): void {
+function announceOpened(target: OfferTarget, displayHost: string, url: string): void {
+  const notice = browserTabRequestedNotice(
+    displayHost,
+    url,
+    "Marquee does not play paid services.",
+  );
   app.showNotice({
     tone: "info",
     title: target.label,
-    body: `Your browser is opening ${displayHost}. Marquee does not play paid services.`,
+    ...notice,
   });
 }

@@ -5,6 +5,7 @@
     title,
     body,
     tone = "error",
+    link,
     actionLabel,
     onAction,
     secondaryLabel,
@@ -13,6 +14,7 @@
     title: string;
     body: string;
     tone?: "info" | "warning" | "error";
+    link?: { href: string; label: string };
     actionLabel?: string;
     onAction?: () => void;
     secondaryLabel?: string;
@@ -27,8 +29,13 @@
   <div class="copy">
     <h2>{title}</h2>
     <p>{body}</p>
-    {#if (actionLabel && onAction) || (secondaryLabel && onSecondary)}
+    {#if link || (actionLabel && onAction) || (secondaryLabel && onSecondary)}
       <div class="actions">
+        {#if link}
+          <a class="button-line" href={link.href} target="_blank" rel="noopener noreferrer"
+            >{link.label}</a
+          >
+        {/if}
         {#if actionLabel && onAction}
           <button class="button-line" onclick={onAction}>{actionLabel}</button>
         {/if}

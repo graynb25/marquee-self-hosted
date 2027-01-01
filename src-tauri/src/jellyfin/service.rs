@@ -215,8 +215,6 @@ impl JellyfinService {
         }
     }
 
-    /// Keep one pending request per server URL. A new start replaces the old
-    /// record, and expired records are dropped before a new one is inserted.
     pub fn start_quick_connect(
         &self,
         owner: &str,
@@ -241,10 +239,7 @@ impl JellyfinService {
             .lock()
             .map_err(|_| AppError::internal("The Quick Connect store is unavailable."))?;
         let now = Instant::now();
-        pending.retain(|_, entry| {
-            now < entry.expires_at
-                && !(entry.owner == owner && entry.base_url == normalized.display)
-        });
+        pending.retain(|_, entry| now < entry.expires_at);
         let handle = loop {
             let candidate = random_hex(16)?;
             if !pending.contains_key(&candidate) {
@@ -267,7 +262,7 @@ impl JellyfinService {
         Ok(JellyfinQuickConnectStart {
             handle,
             code: code.to_string(),
-            approve_url: format!("{}/web/#/quickconnect", normalized.display),
+            approve_url: format!("{}/web/#/quickconnect?code={code}", normalized.display),
             server_name: public.server_name.clone(),
             version: public.version.clone(),
         })
@@ -304,8 +299,8 @@ impl JellyfinService {
         match status {
             QuickConnectStatus::Waiting => Ok(JellyfinQuickConnectPoll::Waiting),
             QuickConnectStatus::Approved(session) => {
-                // The record must still be ours after the network call. Cancel,
-                // expiry and a replacement start all remove it first.
+                // The record must still be ours after the network call. Cancel
+                // and expiry remove it first.
                 {
                     let mut current = self.pending_quick_connect.lock().map_err(|_| {
                         AppError::internal("The Quick Connect store is unavailable.")

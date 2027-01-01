@@ -45,6 +45,8 @@ pub enum ErrorCode {
     ExtensionTimeout,
     #[serde(rename = "EXT_OOM")]
     ExtensionOutOfMemory,
+    #[serde(rename = "OWNER_ONLY")]
+    OwnerOnly,
     #[serde(rename = "EXT_DENIED")]
     ExtensionDenied,
     #[serde(rename = "EXT_INVALID")]
@@ -108,6 +110,7 @@ impl ErrorCode {
             Self::MediaServerDenied => "MEDIA_SERVER_DENIED",
             Self::ExtensionTimeout => "EXT_TIMEOUT",
             Self::ExtensionOutOfMemory => "EXT_OOM",
+            Self::OwnerOnly => "OWNER_ONLY",
             Self::ExtensionDenied => "EXT_DENIED",
             Self::ExtensionInvalid => "EXT_INVALID",
             Self::ExtensionDisabled => "EXT_DISABLED",

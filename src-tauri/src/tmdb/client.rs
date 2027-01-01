@@ -19,6 +19,7 @@ pub struct TmdbResponse {
     pub last_modified: Option<String>,
 }
 
+#[derive(Clone)]
 pub struct TmdbClient {
     http: Client,
     base_url: Url,
@@ -58,9 +59,6 @@ impl TmdbClient {
         }
     }
 
-    /// Test only: the same client against a local stand-in server, so key
-    /// validation runs without the network.
-    #[cfg(test)]
     pub fn with_base_url(&self, base_url: &str) -> AppResult<Self> {
         Ok(Self {
             http: self.http.clone(),

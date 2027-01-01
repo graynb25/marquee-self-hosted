@@ -108,58 +108,6 @@ export function hostFromUrl(value: string): string {
   }
 }
 
-/** A local string policy that mirrors the Rust grant check for the setup form. */
-export function isPrivateHostInput(value: string): boolean {
-  const candidate = value.includes("://") ? value : `http://${value}`;
-  let host: string;
-  try {
-    host = new URL(candidate).hostname.trim().toLowerCase().replace(/\.$/, "");
-    host = host.replace(/^\[/, "").replace(/\]$/, "");
-  } catch {
-    return false;
-  }
-  if (!host) return false;
-  if (host === "localhost" || host.endsWith(".localhost")) return true;
-  const ipv4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
-  if (ipv4) {
-    const octets = ipv4.slice(1).map(Number);
-    if (octets.some((part) => !Number.isFinite(part) || part > 255)) return false;
-    const [first, second] = octets;
-    if (first === undefined || second === undefined) return false;
-    return (
-      first === 10 ||
-      first === 127 ||
-      (first === 169 && second === 254) ||
-      (first === 172 && second >= 16 && second <= 31) ||
-      (first === 192 && second === 168) ||
-      (first === 100 && second >= 64 && second <= 127)
-    );
-  }
-  if (host.includes(":")) {
-    if (host === "::1") return true;
-    if (host.startsWith("fc") || host.startsWith("fd")) return true;
-    if (
-      host.startsWith("fe8") ||
-      host.startsWith("fe9") ||
-      host.startsWith("fea") ||
-      host.startsWith("feb")
-    ) {
-      return true;
-    }
-  }
-  if (!host.includes(".")) return true;
-  return [
-    ".local",
-    ".lan",
-    ".internal",
-    ".localdomain",
-    ".home.arpa",
-    ".home",
-    ".intranet",
-    ".plex.direct",
-  ].some((suffix) => host.endsWith(suffix));
-}
-
 export function formatLastSeen(seconds: number | null): string {
   if (!seconds) return "Not seen yet";
   const now = Math.floor(Date.now() / 1000);

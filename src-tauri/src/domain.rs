@@ -1,4 +1,6 @@
 use std::fmt;
+
+use crate::security::keyring::{KeyKind, TmdbKeySource, TmdbKeys};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -510,19 +512,32 @@ pub struct Bootstrap {
     pub theme: String,
     pub onboarding_complete: bool,
     pub settings: crate::db::settings::AppSettings,
-    pub tmdb_key_present: bool,
-    pub tmdb_key_kind: String,
+    pub is_owner: bool,
+    pub tmdb_key: TmdbKeyStatus,
     pub providers: Vec<ProviderDto>,
     pub sources: SourceState,
     pub media_servers: Vec<MediaServerSummary>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct TmdbKeyResult {
-    pub key_present: bool,
-    pub key_kind: String,
-    pub demo_mode: bool,
+pub struct TmdbKeyStatus {
+    pub source: Option<TmdbKeySource>,
+    pub kind: Option<KeyKind>,
+    pub own_saved: bool,
+    pub server_saved: bool,
+}
+
+impl From<TmdbKeys> for TmdbKeyStatus {
+    fn from(keys: TmdbKeys) -> Self {
+        let in_use = keys.in_use.as_ref();
+        Self {
+            source: in_use.map(|(source, _)| *source),
+            kind: in_use.map(|(_, credential)| credential.kind()),
+            own_saved: keys.own_saved,
+            server_saved: keys.server_saved,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -664,8 +679,6 @@ pub struct JellyfinQuickConnectStartInput {
 pub struct JellyfinQuickConnectStart {
     pub handle: String,
     pub code: String,
-    /// Jellyfin's own Quick Connect page, where the user signs in however
-    /// their server allows and approves the code.
     pub approve_url: String,
     pub server_name: String,
     pub version: String,

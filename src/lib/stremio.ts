@@ -1,4 +1,9 @@
-import { ApiCallError, stremioAddonOpen, type StremioStreamItem } from "./api";
+import {
+  ApiCallError,
+  openExternalUrl,
+  stremioAddonOpen,
+  type StremioStreamItem,
+} from "./api";
 import { hasBackend } from "./ipc";
 
 /**
@@ -91,19 +96,7 @@ export async function openStremioExternalUrl(
     });
   }
   if (!hasBackend()) {
-    const opened = window.open(trimmed, "_blank", "noopener,noreferrer");
-    if (!opened) {
-      throw new ApiCallError({
-        code: "OPENER_ERROR",
-        message: "The browser blocked the new tab. Allow pop-ups and try again.",
-        diagnosticsId: "browser-preview",
-      });
-    }
-    try {
-      opened.opener = null;
-    } catch {
-      // Cross origin windows may refuse the assignment. The tab is open.
-    }
+    openExternalUrl(trimmed);
     return { url: trimmed, displayHost: stremioHostOf(trimmed) ?? "the addon service" };
   }
   return stremioAddonOpen(addonId, trimmed);

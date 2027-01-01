@@ -13,6 +13,7 @@ use serde_json::Value;
 
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
+use futures_util::stream::{self, StreamExt};
 
 use crate::db::catalog;
 use crate::db::now_secs;
@@ -23,16 +24,17 @@ use crate::domain::{
     ExtVerifyInput, ExtVerifyResult, HistoryClearResult, HistoryListInput, HomePayload,
     LibraryEntryDto, LibraryListInput, LibraryUpsertInput, MediaServerSummary, ProgressSetInput,
     ProgressSummary, ProviderDto, SearchInput, SearchPage, SeasonDetailDto, SeasonDetailInput,
-    Section, SourceState, TitleDetail, TitleDetailInput, TitleSummary, TmdbKeyResult,
+    Section, SourceState, TitleDetail, TitleDetailInput, TitleSummary, TmdbKeyStatus,
     TmdbTestResult,
 };
-use crate::error::{AppError, AppResult};
+use crate::error::{AppError, AppResult, ErrorCode};
 use crate::ext::install::ExtensionInspect;
 use crate::ext::pstream::{valid_extension_id, PstreamPlanInput, PstreamProgressInput};
 use crate::ext::service::{ExtensionHealth, ExtensionInfo, ExtensionLogEntry, ExtensionRunResult};
 use crate::player::PlaybackPlan;
 use crate::security::keyring::{
-    delete_tmdb_key_for_subject, write_tmdb_key_for_subject, Credential,
+    delete_server_tmdb_key, delete_tmdb_key_for_subject, write_server_tmdb_key,
+    write_tmdb_key_for_subject, Credential,
 };
 use crate::state::AppState;
 use crate::tmdb::normalize::NormalizedTitle;
@@ -41,6 +43,8 @@ use super::browser_check as browser_check_dispatch;
 use super::external_open;
 use super::media;
 use super::stremio as stremio_dispatch;
+
+const CALENDAR_REQUESTS_AT_ONCE: usize = 8;
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct InvokeRequest {
@@ -74,9 +78,9 @@ pub async fn dispatch(state: &AppState, subject: &str, request: InvokeRequest) -
         "bootstrap" => to_value(bootstrap(state, scope, &subject).await?),
         "settings_get" => to_value(settings_get(state, scope).await?),
         "settings_update" => to_value(settings_update(state, scope, &args).await?),
-        "tmdb_set_key" => to_value(tmdb_set_key(state, &subject, &args).await?),
+        "tmdb_set_key" => to_value(tmdb_set_key(state, scope, &subject, &args).await?),
         "tmdb_test_key" => to_value(tmdb_test_key(state, &subject, &args).await?),
-        "tmdb_clear_key" => to_value(tmdb_clear_key(state, &subject, &args).await?),
+        "tmdb_clear_key" => to_value(tmdb_clear_key(state, scope, &subject, &args).await?),
         "library_list" => to_value(library_list(state, scope, &args).await?),
         "library_upsert" => to_value(library_upsert(state, scope, &args).await?),
         "library_remove" => to_value(library_remove(state, scope, &args).await?),
@@ -203,14 +207,15 @@ where
 }
 
 fn app_info(state: &AppState, subject: &str) -> AppInfo {
+    let tmdb_key = state.tmdb_key_status(subject);
     AppInfo {
         name: "Marquee Self-Hosted",
         version: state.version,
         platform: std::env::consts::OS,
         arch: std::env::consts::ARCH,
-        demo: !state.tmdb_key_present(subject),
+        demo: tmdb_key.source.is_none(),
         schema_version: state.db.schema_version(),
-        tmdb_key_present: state.tmdb_key_present(subject),
+        tmdb_key_present: tmdb_key.source.is_some(),
     }
 }
 
@@ -229,23 +234,23 @@ async fn bootstrap(state: &AppState, scope: Scope, subject: &str) -> AppResult<B
         .run(move |conn| catalog::providers_list(conn, &subscribed))
         .await?;
     let media_servers = list_summaries(state, scope).await?;
-    let tmdb_key_present = state.tmdb_key_present(subject);
+    let tmdb_key = state.tmdb_key_status(subject);
 
     Ok(Bootstrap {
         app_version: state.version.to_string(),
         schema_version: state.db.schema_version(),
-        demo_mode: !tmdb_key_present,
+        demo_mode: tmdb_key.source.is_none(),
         region: settings.region.clone(),
         language: settings.language.clone(),
         theme: settings.theme.clone(),
         onboarding_complete: settings.onboarding_complete,
         sources: SourceState {
-            tmdb_enabled: tmdb_key_present,
+            tmdb_enabled: tmdb_key.source.is_some(),
             subscribed_providers: settings.subscribed_providers.clone(),
             local_servers: settings.local_servers.clone(),
         },
-        tmdb_key_present,
-        tmdb_key_kind: state.tmdb_key_kind(subject).as_str().to_string(),
+        is_owner: is_owner(state, scope).await?,
+        tmdb_key,
         settings,
         providers,
         media_servers,
@@ -282,6 +287,8 @@ async fn settings_update(state: &AppState, scope: Scope, args: &Value) -> AppRes
 #[serde(deny_unknown_fields)]
 struct TmdbSetKeyArgs {
     key: String,
+    #[serde(default, rename = "forEveryone")]
+    for_everyone: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -293,29 +300,42 @@ struct TmdbTestKeyArgs {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct TmdbClearKeyArgs {}
+struct TmdbClearKeyArgs {
+    #[serde(default, rename = "forEveryone")]
+    for_everyone: bool,
+}
 
-/// Save the caller's own TMDB key in the encrypted server store. The key is
-/// checked against TMDB exactly as Test does before anything is written, so a
-/// shape-valid but rejected key is never stored. The value is never echoed,
-/// logged or placed in a response, and the caller's subject names the store
-/// entry, so no other subject reads it.
-async fn tmdb_set_key(state: &AppState, subject: &str, args: &Value) -> AppResult<TmdbKeyResult> {
+async fn tmdb_set_key(
+    state: &AppState,
+    scope: Scope,
+    subject: &str,
+    args: &Value,
+) -> AppResult<TmdbKeyStatus> {
     let input: TmdbSetKeyArgs = strict_input(args)?;
+    if input.for_everyone {
+        require_server_key_owner(state, scope).await?;
+    }
     let credential = Credential::from_key(&input.key)?;
-    let tmdb = state.tmdb_for(subject)?;
-    check_tmdb_key(&tmdb, credential.clone()).await?;
+    check_tmdb_key(&state.tmdb, credential.clone()).await?;
     let secret = credential.secret().to_string();
-    let owner = subject.to_string();
-    tokio::task::spawn_blocking(move || write_tmdb_key_for_subject(&owner, &secret))
-        .await
-        .map_err(|_| AppError::keyring_unavailable())??;
-    let saved = state.tmdb_for(subject)?;
-    Ok(TmdbKeyResult {
-        key_present: saved.has_key(),
-        key_kind: saved.key_kind().as_str().to_string(),
-        demo_mode: !saved.has_key(),
+    let caller = subject.to_string();
+    tokio::task::spawn_blocking(move || match input.for_everyone {
+        true => write_server_tmdb_key(&secret),
+        false => write_tmdb_key_for_subject(&caller, &secret),
     })
+    .await
+    .map_err(|_| AppError::keyring_unavailable())??;
+    Ok(state.tmdb_key_status(subject))
+}
+
+async fn require_server_key_owner(state: &AppState, scope: Scope) -> AppResult<()> {
+    if is_owner(state, scope).await? {
+        return Ok(());
+    }
+    Err(AppError::new(
+        ErrorCode::OwnerOnly,
+        "Only the owner can change the TMDB key for everyone.",
+    ))
 }
 
 /// Test a key that was typed into the page, or the caller's stored key when
@@ -324,15 +344,15 @@ async fn tmdb_set_key(state: &AppState, subject: &str, args: &Value) -> AppResul
 async fn tmdb_test_key(state: &AppState, subject: &str, args: &Value) -> AppResult<TmdbTestResult> {
     let input: TmdbTestKeyArgs = strict_input(args)?;
     let provided = input.key.filter(|value| !value.trim().is_empty());
-    let tmdb = state.tmdb_for(subject)?;
     let (kind, checked) = match provided.as_deref() {
         Some(value) => {
             let credential = Credential::from_key(value)?;
             let kind = credential.kind();
-            let checked = check_tmdb_key(&tmdb, credential).await?;
+            let checked = check_tmdb_key(&state.tmdb, credential).await?;
             (kind, checked)
         }
         None => {
+            let tmdb = state.tmdb_for(subject)?;
             let kind = tmdb.key_kind();
             let checked = tmdb.test_key(None).await?;
             (kind, checked)
@@ -355,20 +375,24 @@ async fn check_tmdb_key(
     tmdb.with_credential(Some(credential)).test_key(None).await
 }
 
-/// Clear only the caller's own stored key. A deployment default, when one is
-/// configured, is service configuration and is not the caller's to delete.
-async fn tmdb_clear_key(state: &AppState, subject: &str, args: &Value) -> AppResult<TmdbKeyResult> {
-    let _: TmdbClearKeyArgs = strict_input(args)?;
-    let owner = subject.to_string();
-    tokio::task::spawn_blocking(move || delete_tmdb_key_for_subject(&owner))
-        .await
-        .map_err(|_| AppError::keyring_unavailable())??;
-    let tmdb = state.tmdb_for(subject)?;
-    Ok(TmdbKeyResult {
-        key_present: tmdb.has_key(),
-        key_kind: tmdb.key_kind().as_str().to_string(),
-        demo_mode: !tmdb.has_key(),
+async fn tmdb_clear_key(
+    state: &AppState,
+    scope: Scope,
+    subject: &str,
+    args: &Value,
+) -> AppResult<TmdbKeyStatus> {
+    let input: TmdbClearKeyArgs = strict_input(args)?;
+    if input.for_everyone {
+        require_server_key_owner(state, scope).await?;
+    }
+    let caller = subject.to_string();
+    tokio::task::spawn_blocking(move || match input.for_everyone {
+        true => delete_server_tmdb_key(),
+        false => delete_tmdb_key_for_subject(&caller),
     })
+    .await
+    .map_err(|_| AppError::keyring_unavailable())??;
+    Ok(state.tmdb_key_status(subject))
 }
 
 async fn library_list(
@@ -869,8 +893,14 @@ async fn calendar(
     let mut fetched = Vec::new();
     let mut stale = false;
     let mut first_error: Option<AppError> = None;
-    for (title_id, tmdb_id) in refs {
-        match tmdb.air_dates(tmdb_id, &settings.language).await {
+    let mut air_dates = stream::iter(refs)
+        .map(|(title_id, tmdb_id)| {
+            let (tmdb, language) = (&tmdb, &settings.language);
+            async move { (title_id, tmdb.air_dates(tmdb_id, language).await) }
+        })
+        .buffered(CALENDAR_REQUESTS_AT_ONCE);
+    while let Some((title_id, outcome)) = air_dates.next().await {
+        match outcome {
             Ok(value) => {
                 stale |= value.stale;
                 fetched.push((title_id, value.value));
@@ -992,10 +1022,7 @@ async fn title_detail(
                 })
                 .await?
                 .ok_or_else(|| AppError::not_found("The title could not be loaded."))?;
-            Ok(TitleDetail {
-                stale: stale || loaded.stale,
-                ..loaded
-            })
+            Ok(TitleDetail { stale, ..loaded })
         }
         Err(error) => {
             if let Some(title_id) = existing_id {
@@ -1331,14 +1358,17 @@ fn extension_id_arg(raw: &str) -> AppResult<String> {
     Ok(id.to_string())
 }
 
+async fn is_owner(state: &AppState, scope: Scope) -> AppResult<bool> {
+    state
+        .db
+        .run(move |conn| scoped::user_is_owner(conn, scope))
+        .await
+}
+
 /// Install and remove are owner-only. The role comes from users.role for the
 /// resolved scope, never from the request.
 async fn require_owner(state: &AppState, scope: Scope) -> AppResult<()> {
-    let owner = state
-        .db
-        .run(move |conn| scoped::user_is_owner(conn, scope))
-        .await?;
-    if !owner {
+    if !is_owner(state, scope).await? {
         return Err(AppError::extension_denied(
             "Only the install owner can install or remove extensions.",
         ));

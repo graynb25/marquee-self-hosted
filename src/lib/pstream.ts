@@ -3,6 +3,7 @@ import {
   extensionOpen,
   extensionOpenLink,
   type PstreamPickerStream,
+  openExternalUrl,
 } from "./api";
 import { hasBackend, isWebBackend } from "./ipc";
 
@@ -78,19 +79,7 @@ export async function openPstreamExternalUrl(
     });
   }
   if (!hasBackend()) {
-    const opened = window.open(trimmed, "_blank", "noopener,noreferrer");
-    if (!opened) {
-      throw new ApiCallError({
-        code: "OPENER_ERROR",
-        message: "The browser blocked the new tab. Allow pop-ups and try again.",
-        diagnosticsId: "browser-preview",
-      });
-    }
-    try {
-      opened.opener = null;
-    } catch {
-      // Cross origin windows may refuse the assignment. The tab is open.
-    }
+    openExternalUrl(trimmed);
     let displayHost = "the source service";
     try {
       displayHost = new URL(trimmed).hostname;

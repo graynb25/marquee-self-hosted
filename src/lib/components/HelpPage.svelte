@@ -32,7 +32,7 @@
     "Demo mode uses the demo catalogue. It does not contact TMDB, Jellyfin, Plex or any extension.",
     "The server uses live TMDB data when a key is stored. Without a key it keeps the local catalogue.",
     webMode
-      ? "In web mode, Jellyfin and Plex playback does not work yet. The media server commands are not implemented on the web server, so browse, direct play, HLS transcode, subtitles and progress against a connected server are not available here."
+      ? "In web mode, Jellyfin and Plex playback works against a connected media server. A server on a private address, such as a LAN address, must be listed by the host in MARQUEE_PRIVATE_SERVERS, for example jellyfin:8096 or 192.168.1.50:32400. A server with a public address needs no entry."
       : "Jellyfin and Plex are real clients. Browse, direct play, Plex HLS transcode, subtitles and progress work against a connected server.",
     "P-Stream and Aether packages are user installed. Nothing is bundled, and a disabled package is never queried.",
     "Paid services stay on the browser handoff. Marquee never plays them.",

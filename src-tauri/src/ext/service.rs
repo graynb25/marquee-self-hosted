@@ -33,7 +33,7 @@ use crate::player::{
     FormatConfidence, PlaybackDecoder, PlaybackHeader, PlaybackKind, PlaybackPlan,
     PlaybackSubtitle, PlaybackVariant,
 };
-use crate::security::keyring::{read_tmdb_key, read_tmdb_key_for_subject, Credential};
+use crate::security::keyring::{resolve_tmdb_keys, Credential};
 use crate::tmdb::service::TmdbService;
 
 const MAX_CONCURRENT_CALLS: usize = 4;
@@ -227,8 +227,7 @@ pub struct ExtensionService {
     /// a fetch is needed; this only stops a burst of plan and progress writes
     /// from starting the same slow request together.
     season_fetches: Arc<Mutex<HashSet<(i64, i64)>>>,
-    /// Test double for the TMDB credential. Production reads the stored key.
-    tmdb_credential: Option<Credential>,
+    pub(crate) host_tmdb_key: Option<Credential>,
     /// Recent source checks. Reopening the picker does not re-probe upstream.
     verify_cache: Arc<Mutex<HashMap<VerifyKey, CachedVerify>>>,
     /// Public AniList client for anime identity. None in tests and when the
@@ -462,7 +461,7 @@ impl ExtensionService {
             locks: Arc::new(Mutex::new(HashMap::new())),
             pending,
             season_fetches: Arc::new(Mutex::new(HashSet::new())),
-            tmdb_credential: None,
+            host_tmdb_key: None,
             verify_cache: Arc::new(Mutex::new(HashMap::new())),
             anilist: None,
             anilist_cooldown: Arc::new(Mutex::new(HashMap::new())),
@@ -477,7 +476,7 @@ impl ExtensionService {
     #[cfg(test)]
     fn with_tmdb_credential(db: Db, credential: Credential) -> Self {
         let mut service = Self::with_pending(db, PendingStore::new());
-        service.tmdb_credential = Some(credential);
+        service.host_tmdb_key = Some(credential);
         service
     }
 
@@ -2189,12 +2188,6 @@ impl ExtensionService {
     /// Fetch one season's episodes when an extension plan or progress write is
     /// the first one to notice the gap. The fetch runs in the background: a
     /// slow or offline TMDB never delays or fails playback.
-    ///
-    /// The subject is the verified caller when the web surface is the origin
-    /// of the write. Its own stored TMDB key is used first, exactly as
-    /// `AppState::tmdb_for` does, and the deployment default is only a
-    /// fallback when the subject has no own entry. The maintenance paths have
-    /// no subject and keep the deployment default.
     async fn ensure_season_episodes(
         &self,
         subject: Option<&str>,
@@ -2212,18 +2205,18 @@ impl ExtensionService {
             return;
         }
         let db = self.db.clone();
-        let test_credential = self.tmdb_credential.clone();
+        let host_key = self.host_tmdb_key.clone();
         let subject = subject.map(str::to_string);
         tokio::spawn(async move {
-            let credential = match test_credential {
-                Some(credential) => Some(credential),
-                None => {
-                    tokio::task::spawn_blocking(move || season_tmdb_credential(subject.as_deref()))
-                        .await
-                        .unwrap_or_default()
-                }
+            let keys = tokio::task::spawn_blocking(move || {
+                resolve_tmdb_keys(subject.as_deref(), host_key)
+            })
+            .await
+            .unwrap_or_else(|_| Err(AppError::keyring_unavailable()));
+            let result = match keys {
+                Ok(keys) => refresh_season_episodes(&db, keys.credential(), tmdb_id, season).await,
+                Err(error) => Err(error),
             };
-            let result = refresh_season_episodes(&db, credential, tmdb_id, season).await;
             if let Err(error) = result {
                 tracing::warn!(
                     code = error.code.as_str(),
@@ -2293,50 +2286,6 @@ async fn refresh_season_episodes(
     let season_detail = fetched.value;
     db.run(move |conn| crate::db::catalog::upsert_season_detail(conn, internal, &season_detail))
         .await
-}
-
-/// Resolve the TMDB credential for one background season fetch. The rule
-/// matches `AppState::tmdb_for`: the subject's own stored key first, the
-/// deployment default only when the subject has no own entry. A stored key
-/// that no longer parses yields no credential instead of borrowing the
-/// default, and no key value is ever logged.
-fn season_tmdb_credential(subject: Option<&str>) -> Option<Credential> {
-    let subject_key = match subject {
-        Some(subject) => match read_tmdb_key_for_subject(subject) {
-            Ok(value) => value,
-            Err(error) => {
-                tracing::warn!(
-                    code = error.code.as_str(),
-                    "TMDB key lookup failed for the season cache"
-                );
-                return None;
-            }
-        },
-        None => None,
-    };
-    let deployment_key = read_tmdb_key().ok().flatten();
-    choose_tmdb_credential(subject_key.as_deref(), deployment_key.as_deref())
-}
-
-/// The precedence rule on its own, kept out of the secret store so it is
-/// tested directly.
-fn choose_tmdb_credential(
-    subject_key: Option<&str>,
-    deployment_key: Option<&str>,
-) -> Option<Credential> {
-    match subject_key {
-        Some(raw) => match Credential::from_key(raw) {
-            Ok(credential) => Some(credential),
-            Err(error) => {
-                tracing::warn!(
-                    code = error.code.as_str(),
-                    "stored TMDB key for this subject is not usable"
-                );
-                None
-            }
-        },
-        None => deployment_key.and_then(|raw| Credential::from_key(raw).ok()),
-    }
 }
 
 /// One cache lookup per picker resolve. The key leaves out the IMDb id on
@@ -4387,7 +4336,7 @@ globalThis.marquee = {
         let credential = Credential::from_key("testkey123456789").expect("credential");
         let service = ExtensionService::with_tmdb_credential(db.clone(), credential);
         // The cache row is the existing TMDB test double: no network is used.
-        refresh_season_episodes(&db, service.tmdb_credential.clone(), 900, 1)
+        refresh_season_episodes(&db, service.host_tmdb_key.clone(), 900, 1)
             .await
             .expect("season refresh");
 
@@ -4441,41 +4390,14 @@ globalThis.marquee = {
         );
     }
 
-    #[test]
-    fn season_credential_follows_the_subject_first_rule() {
-        let subject = "subject-key-0123456789";
-        let deployment = "deployment-key-0123456789";
-        assert_eq!(
-            choose_tmdb_credential(Some(subject), Some(deployment))
-                .map(|credential| credential.secret().to_string()),
-            Some(subject.to_string()),
-            "the caller's own key must win over the deployment default"
-        );
-        assert_eq!(
-            choose_tmdb_credential(None, Some(deployment))
-                .map(|credential| credential.secret().to_string()),
-            Some(deployment.to_string()),
-            "the deployment default is the fallback when the caller has no key"
-        );
-        assert_eq!(
-            choose_tmdb_credential(Some("short"), Some(deployment)),
-            None,
-            "an unusable stored key must not borrow the deployment default"
-        );
-        assert_eq!(choose_tmdb_credential(None, None), None);
-    }
-
     #[tokio::test]
     async fn season_cache_uses_the_subject_key_without_a_deployment_default() {
         let dir =
             std::env::temp_dir().join(format!("marquee-ext-season-key-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         crate::security::keyring::init_secret_store_path(dir.join("marquee-secret-store.json"));
-        assert_eq!(
-            crate::security::keyring::read_tmdb_key().expect("deployment key"),
-            None,
-            "this test needs no deployment default, or it would not prove the subject path"
-        );
+        let without_subject = resolve_tmdb_keys(None, None).expect("keys");
+        assert!(without_subject.credential().is_none());
         let subject = format!("season-subject-{}", std::process::id());
         crate::security::keyring::write_tmdb_key_for_subject(&subject, "subjectkey123456789")
             .expect("write subject key");

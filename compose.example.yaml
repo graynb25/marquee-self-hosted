@@ -17,6 +17,8 @@ services:
       - APP_SECRET_KEY
       - FRONT_PROXY_SHARED_SECRET
       - RUST_LOG
+      # Optional TMDB key for everyone.
+      # - MARQUEE_TMDB_API_KEY
       # Media servers on your own network, as host:port. Private addresses are
       # refused unless listed here. See docs/OUTBOUND-ACCESS.md.
       # - MARQUEE_PRIVATE_SERVERS=jellyfin:8096,192.168.1.50:32400

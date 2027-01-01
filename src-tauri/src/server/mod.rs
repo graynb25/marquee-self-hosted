@@ -137,7 +137,7 @@ pub(super) fn status_for(code: ErrorCode) -> StatusCode {
         ErrorCode::NotFound => StatusCode::NOT_FOUND,
         ErrorCode::NotImplemented => StatusCode::NOT_IMPLEMENTED,
         ErrorCode::Unauthorized => StatusCode::UNAUTHORIZED,
-        ErrorCode::ExtensionDenied => StatusCode::FORBIDDEN,
+        ErrorCode::ExtensionDenied | ErrorCode::OwnerOnly => StatusCode::FORBIDDEN,
         ErrorCode::DbBusy => StatusCode::SERVICE_UNAVAILABLE,
         ErrorCode::MediaServerInvalid
         | ErrorCode::MediaServerDenied
@@ -569,11 +569,10 @@ mod tests {
             app_state.stremio =
                 crate::stremio::service::StremioService::new_for_tests(db, version, upstream);
         }
-        if let Some(key) = tmdb_key {
-            app_state.tmdb.set_credential(
-                crate::security::keyring::Credential::from_key(key).expect("test credential"),
-            );
-        }
+        let host_key = tmdb_key.map(|key| {
+            crate::security::keyring::Credential::from_key(key).expect("test credential")
+        });
+        app_state = app_state.with_host_tmdb_key(host_key);
         if let Some(base_url) = tmdb_base_url {
             app_state.tmdb = app_state
                 .tmdb
@@ -2216,9 +2215,8 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK, "unexpected body: {set}");
-        assert_eq!(set["keyPresent"], serde_json::json!(true));
-        assert_eq!(set["keyKind"], serde_json::json!("api_key"));
-        assert_eq!(set["demoMode"], serde_json::json!(false));
+        assert_eq!(set["source"], serde_json::json!("own"));
+        assert_eq!(set["kind"], serde_json::json!("api_key"));
         assert!(!set.to_string().contains(DUMMY), "the key came back: {set}");
 
         // The entry is the caller's own and the bootstrap reports it without
@@ -2235,8 +2233,8 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(boot["tmdbKeyPresent"], serde_json::json!(true));
-        assert_eq!(boot["tmdbKeyKind"], serde_json::json!("api_key"));
+        assert_eq!(boot["tmdbKey"]["source"], serde_json::json!("own"));
+        assert_eq!(boot["tmdbKey"]["kind"], serde_json::json!("api_key"));
         assert!(!boot.to_string().contains(DUMMY));
 
         // A malformed typed key is a validation answer with no value, and it
@@ -2258,9 +2256,8 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK, "unexpected body: {clear}");
-        assert_eq!(clear["keyPresent"], serde_json::json!(false));
-        assert_eq!(clear["keyKind"], serde_json::json!("none"));
-        assert_eq!(clear["demoMode"], serde_json::json!(true));
+        assert_eq!(clear["source"], serde_json::json!(null));
+        assert_eq!(clear["ownSaved"], serde_json::json!(false));
         assert_eq!(
             crate::security::keyring::read_tmdb_key_for_subject("alice-tmdb-key").expect("read"),
             None
@@ -2294,7 +2291,7 @@ mod tests {
             r#"{"command":"bootstrap","args":{}}"#,
         )
         .await;
-        assert_eq!(boot["tmdbKeyPresent"], serde_json::json!(false));
+        assert_eq!(boot["tmdbKey"]["source"], serde_json::json!(null));
         let (status, clear) = invoke_json(
             &server,
             "bob-tmdb-iso",
@@ -2313,8 +2310,36 @@ mod tests {
             r#"{"command":"bootstrap","args":{}}"#,
         )
         .await;
-        assert_eq!(boot["tmdbKeyPresent"], serde_json::json!(true));
+        assert_eq!(boot["tmdbKey"]["source"], serde_json::json!("own"));
         assert!(!boot.to_string().contains(DUMMY));
+    }
+
+    #[tokio::test]
+    async fn only_the_owner_changes_the_tmdb_key_for_everyone() {
+        ensure_secret_store();
+        let server = build_test_server("tmdb-key-everyone");
+        claim_tenant(&server, "owner-tmdb-everyone");
+        claim_tenant(&server, "member-tmdb-everyone");
+        for command in [
+            tmdb_command(
+                "tmdb_set_key",
+                r#"{"key":"0123456789abcdef","forEveryone":true}"#,
+            ),
+            tmdb_command("tmdb_clear_key", r#"{"forEveryone":true}"#),
+        ] {
+            let (status, body) = invoke_json(&server, "member-tmdb-everyone", &command).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "unexpected body: {body}");
+            assert_eq!(body["code"], serde_json::json!("OWNER_ONLY"));
+        }
+
+        for (subject, is_owner) in [
+            ("owner-tmdb-everyone", true),
+            ("member-tmdb-everyone", false),
+        ] {
+            let bootstrap = r#"{"command":"bootstrap","args":{}}"#;
+            let (_, boot) = invoke_json(&server, subject, bootstrap).await;
+            assert_eq!(boot["isOwner"], serde_json::json!(is_owner));
+        }
     }
 
     #[tokio::test]

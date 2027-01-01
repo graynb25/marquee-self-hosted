@@ -14,12 +14,6 @@ pub struct CacheRow {
     pub expires_at: i64,
 }
 
-impl CacheRow {
-    pub fn is_fresh(&self, now: i64) -> bool {
-        now < self.expires_at
-    }
-}
-
 pub fn get(conn: &Connection, key: &str) -> AppResult<Option<CacheRow>> {
     conn.query_row(
         "SELECT key, kind, body, etag, last_modified, status, fetched_at, expires_at
@@ -77,13 +71,18 @@ pub fn touch(conn: &Connection, key: &str, fetched_at: i64, expires_at: i64) -> 
     Ok(())
 }
 
+pub fn delete_fetched_before(conn: &Connection, oldest: i64) -> AppResult<()> {
+    conn.execute("DELETE FROM api_cache WHERE fetched_at < ?1", [oldest])?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::db::Db;
 
     #[test]
-    fn cache_round_trip_and_freshness() {
+    fn cache_rows_round_trip_until_deleted() {
         let db = Db::open_in_memory().expect("db");
         db.with_conn(|conn| {
             let row = CacheRow {
@@ -100,13 +99,16 @@ mod tests {
             let loaded = get(conn, &row.key)?.expect("cache row");
             assert_eq!(loaded.body, row.body);
             assert_eq!(loaded.etag.as_deref(), Some("\"abc\""));
-            assert!(loaded.is_fresh(150));
-            assert!(!loaded.is_fresh(200));
 
             touch(conn, &row.key, 300, 400)?;
             let touched = get(conn, &row.key)?.expect("touched row");
             assert_eq!(touched.fetched_at, 300);
             assert_eq!(touched.expires_at, 400);
+
+            delete_fetched_before(conn, 300)?;
+            assert!(get(conn, &row.key)?.is_some());
+            delete_fetched_before(conn, 301)?;
+            assert!(get(conn, &row.key)?.is_none());
             Ok(())
         })
         .expect("cache test");
