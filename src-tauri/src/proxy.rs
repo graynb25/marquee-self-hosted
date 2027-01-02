@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use axum::body::Body;
 use axum::extract::{Request, State};
@@ -27,6 +28,8 @@ use crate::plex::client::{
 };
 
 const MAX_CONCURRENT_REQUESTS: usize = 8;
+const MAX_CONCURRENT_IMAGES: usize = 8;
+const MAX_IMAGE_WAIT: Duration = Duration::from_secs(15);
 const MAX_IMAGE_BYTES: u64 = 32 * 1024 * 1024;
 /// A runaway guard for a streamed body, not a media limit. A film over the
 /// proxy can be many gigabytes, and a video element often asks for the whole
@@ -166,6 +169,16 @@ impl ProxyAuth {
             }
         }
     }
+
+    fn is_image(self, path: &str) -> bool {
+        match self {
+            Self::Jellyfin => {
+                let lower = path.to_ascii_lowercase();
+                lower.starts_with("items/") && lower.contains("/images/")
+            }
+            Self::Plex => plex_image_path_allowed(path),
+        }
+    }
 }
 
 pub(crate) struct ProxyState {
@@ -180,6 +193,7 @@ pub(crate) struct ProxyState {
     port: u16,
     client: reqwest::Client,
     permits: Arc<Semaphore>,
+    image_permits: Arc<Semaphore>,
     transcode: Mutex<Option<String>>,
     jellyfin_transcode: Mutex<Option<JellyfinTranscode>>,
 }
@@ -273,6 +287,7 @@ impl ProxySession {
             port: address.port(),
             client,
             permits: Arc::new(Semaphore::new(MAX_CONCURRENT_REQUESTS)),
+            image_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_IMAGES)),
             transcode: Mutex::new(None),
             jellyfin_transcode: Mutex::new(None),
         });
@@ -324,6 +339,7 @@ impl ProxySession {
             port: 0,
             client,
             permits: Arc::new(Semaphore::new(MAX_CONCURRENT_REQUESTS)),
+            image_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_IMAGES)),
             transcode: Mutex::new(None),
             jellyfin_transcode: Mutex::new(None),
         });
@@ -375,7 +391,7 @@ fn same_origin_base(server_id: &str) -> String {
 fn media_client(base: &Url) -> AppResult<reqwest::Client> {
     crate::outbound::media_server(base)?
         .user_agent(format!("Marquee/{}", env!("CARGO_PKG_VERSION")))
-        .connect_timeout(std::time::Duration::from_secs(5))
+        .connect_timeout(Duration::from_secs(5))
         .redirect(reqwest::redirect::Policy::none())
         .pool_max_idle_per_host(0)
         .build()
@@ -750,9 +766,17 @@ pub(crate) async fn forward_media_request(
         );
     };
 
-    let permit = match state.permits.clone().try_acquire_owned() {
-        Ok(permit) => permit,
-        Err(_) => return plain(StatusCode::SERVICE_UNAVAILABLE, "The proxy is busy."),
+    let permit = if state.auth.is_image(rest) {
+        let queued = state.image_permits.clone().acquire_owned();
+        tokio::time::timeout(MAX_IMAGE_WAIT, queued)
+            .await
+            .ok()
+            .and_then(Result::ok)
+    } else {
+        state.permits.clone().try_acquire_owned().ok()
+    };
+    let Some(permit) = permit else {
+        return plain(StatusCode::SERVICE_UNAVAILABLE, "The proxy is busy.");
     };
 
     let head = request.method() == Method::HEAD;
@@ -1737,6 +1761,128 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn posters_wait_for_their_turn_without_holding_up_playback() {
+        let server = MockJellyfin::start(|_| Reply::bytes(200, "image/png", b"DATA".to_vec()));
+        let proxy = session(server.base_url()).await;
+        let forward = |path: &'static str| {
+            let request = Request::new(Body::empty());
+            forward_media_request(Arc::clone(&proxy.state), request, path, "")
+        };
+        let busy = proxy
+            .state
+            .image_permits
+            .clone()
+            .acquire_many_owned(MAX_CONCURRENT_IMAGES as u32)
+            .await
+            .expect("every image permit");
+
+        let mut poster = Box::pin(forward("Items/movie-1/Images/Primary"));
+        assert!(futures_util::poll!(&mut poster).is_pending());
+        assert_eq!(
+            proxy.state.permits.available_permits(),
+            MAX_CONCURRENT_REQUESTS
+        );
+        assert_eq!(forward("Videos/movie-1/stream").await.status(), 200);
+
+        drop(busy);
+        assert_eq!(poster.await.status(), 200);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn image_wait_timeout_answers_busy_without_holding_playback_permits() {
+        let server = MockJellyfin::start(|_| Reply::bytes(200, "image/png", b"DATA".to_vec()));
+        let proxy = session(server.base_url()).await;
+        let busy = proxy
+            .state
+            .image_permits
+            .clone()
+            .acquire_many_owned(MAX_CONCURRENT_IMAGES as u32)
+            .await
+            .expect("every image permit");
+        let request = Request::new(Body::empty());
+        let mut poster = Box::pin(forward_media_request(
+            Arc::clone(&proxy.state),
+            request,
+            "Items/movie-1/images/Primary",
+            "",
+        ));
+        assert!(
+            futures_util::poll!(&mut poster).is_pending(),
+            "a mixed-case image request should wait for an image permit"
+        );
+        assert_eq!(
+            proxy.state.permits.available_permits(),
+            MAX_CONCURRENT_REQUESTS,
+            "an image waiting for its pool must not hold a playback permit"
+        );
+
+        tokio::time::advance(MAX_IMAGE_WAIT + Duration::from_millis(1)).await;
+        let response = match futures_util::poll!(&mut poster) {
+            std::task::Poll::Ready(response) => response,
+            std::task::Poll::Pending => panic!("image wait did not time out"),
+        };
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("busy body");
+        assert_eq!(body.as_ref(), b"The proxy is busy.");
+        assert!(server.requests().is_empty());
+        drop(busy);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn non_image_request_fails_immediately_when_the_media_pool_is_full() {
+        let server = MockJellyfin::start(|_| Reply::bytes(200, "video/mp4", b"VIDEO".to_vec()));
+        let proxy = session(server.base_url()).await;
+        let busy = proxy
+            .state
+            .permits
+            .clone()
+            .acquire_many_owned(MAX_CONCURRENT_REQUESTS as u32)
+            .await
+            .expect("every non-image permit");
+        assert_eq!(
+            proxy.state.image_permits.available_permits(),
+            MAX_CONCURRENT_IMAGES
+        );
+        let request = Request::new(Body::empty());
+        let mut video = Box::pin(forward_media_request(
+            Arc::clone(&proxy.state),
+            request,
+            "Videos/movie-1/stream.mp4",
+            "",
+        ));
+        let response = match futures_util::poll!(&mut video) {
+            std::task::Poll::Ready(response) => response,
+            std::task::Poll::Pending => {
+                panic!("a video request must not wait when the media pool is full")
+            }
+        };
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("busy body");
+        assert_eq!(body.as_ref(), b"The proxy is busy.");
+        assert!(server.requests().is_empty());
+        drop(busy);
+    }
+
+    #[test]
+    fn image_classification_matches_only_artwork() {
+        assert!(ProxyAuth::Plex.is_image("library/metadata/123/thumb"));
+        assert!(ProxyAuth::Plex.is_image("library/metadata/123/art/1700000000"));
+        assert!(!ProxyAuth::Plex.is_image("library/parts/456/1700000000/film.mp4"));
+        assert!(!ProxyAuth::Plex.is_image("library/streams/5"));
+        assert!(!ProxyAuth::Plex.is_image("video/:/transcode/universal/start.m3u8"));
+
+        assert!(ProxyAuth::Jellyfin.is_image("Items/movie-1/Images/Primary"));
+        assert!(ProxyAuth::Jellyfin.is_image("Items/movie-1/images/Primary"));
+        assert!(!ProxyAuth::Jellyfin.is_image("Items/movie-1/PlaybackInfo"));
+        assert!(!ProxyAuth::Jellyfin.is_image("Videos/movie-1/stream.mp4"));
+        assert!(!ProxyAuth::Jellyfin.is_image("Audio/track-1/stream.mp3"));
+    }
+
+    #[tokio::test]
     async fn forwards_get_with_the_token_header_and_content_type() {
         let server = MockJellyfin::start(|request| {
             if request.path == "/jellyfin/Items/movie-1/Images/Primary?maxHeight=450" {
@@ -2002,7 +2148,7 @@ mod tests {
                 // Hold the connection open until the client drops it, so the
                 // declared length is never contradicted mid-test. The timeout
                 // keeps the thread from outliving a failed assertion.
-                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
                 let mut sink = [0u8; 1];
                 let _ = stream.read(&mut sink);
             }
