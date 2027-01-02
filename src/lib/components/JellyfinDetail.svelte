@@ -319,9 +319,9 @@
               </div>
               <p>
                 This title lives on your own Jellyfin server. Marquee plays a
-                browser-compatible direct stream through a loopback proxy and
-                sends position and pause state back to Jellyfin. A file that
-                needs transcoding opens in Jellyfin instead.
+                browser-compatible direct stream through the Marquee server's
+                media route and sends position and pause state back to Jellyfin.
+                A file that needs transcoding opens in Jellyfin instead.
               </p>
               <div class="server-actions">
                 <button class="button-line" onclick={openSettings}>

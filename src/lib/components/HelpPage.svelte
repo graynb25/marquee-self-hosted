@@ -121,14 +121,8 @@
       <div>
         <span class="legend-badge">LOCAL</span>
         <p>
-          {#if webMode}
-            A connected Jellyfin or Plex server in the desktop build. In web
-            mode, media server playback is not implemented yet, so connecting
-            one here cannot browse or play a library here.
-          {:else}
-            A connected Jellyfin or Plex server. Connect one in Settings to browse
-            and play your library here.
-          {/if}
+          A connected Jellyfin or Plex server. Connect one in Settings to browse
+          and play your library here.
         </p>
       </div>
     </div>

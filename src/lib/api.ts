@@ -43,6 +43,7 @@ export type ApiErrorCode =
   | "TMDB_429"
   | "TMDB_ERROR"
   | "NO_TMDB_KEY"
+  | "DEMO_TITLE_MISSING"
   | "KEYRING_UNAVAILABLE"
   | "DB_BUSY"
   | "DB_CORRUPT"
@@ -4594,9 +4595,19 @@ function demoLibraryEntry(title: Title): ApiLibraryEntry {
   };
 }
 
+function requireDemoTitle(id: string): Title {
+  const title = titleById(id);
+  if (title) return title;
+  throw new ApiCallError({
+    code: "DEMO_TITLE_MISSING",
+    message:
+      "This title is not in the demo catalogue. Turn on live TMDB data in Settings to open or add it.",
+    diagnosticsId: "demo-catalogue",
+  });
+}
+
 function demoDetail(id: string): ApiTitleDetail {
-  const title = titleById(id) ?? titles[0];
-  if (!title) throw new Error("The demo catalogue is empty.");
+  const title = requireDemoTitle(id);
   const builtin = title.id === PLAYBACK_FILM_ID;
 
   const seasonCount = title.seasonCount ?? (title.kind === "film" ? 0 : 1);
@@ -4721,8 +4732,7 @@ function demoLibrary(): ApiLibraryEntry[] {
 }
 
 function demoLibraryUpsert(input: LibraryUpsertInput): ApiLibraryEntry {
-  const title = titleById(input.titleId) ?? titles[0];
-  if (!title) throw new Error("The demo catalogue is empty.");
+  const title = requireDemoTitle(input.titleId);
   return {
     ...demoLibraryEntry(title),
     status: input.status,

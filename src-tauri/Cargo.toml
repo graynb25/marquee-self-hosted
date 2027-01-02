@@ -1,6 +1,6 @@
 [package]
 name = "marquee-self-hosted"
-version = "0.1.0"
+version = "0.2.0"
 description = "Headless self-hosted server baseline for Marquee Self-Hosted."
 edition = "2021"
 
@@ -37,4 +37,5 @@ base64 = "0.22"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 
 [dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
 tower = { version = "0.5", features = ["util"] }

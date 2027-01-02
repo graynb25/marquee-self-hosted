@@ -180,9 +180,11 @@
     <p class="eyebrow">Jellyfin</p>
     <h2 id="jellyfin-setup-title">Connect your own library</h2>
     <p class="setup-copy">
-      Add the server address, username and password in Settings. Marquee reads
-      your libraries, artwork and progress from your own server, then plays
-      browser-compatible direct streams through a local proxy.
+      Add the server address in Settings, then approve Marquee in Jellyfin. If
+      Quick Connect is off, sign in with your Jellyfin username and password
+      instead. Marquee reads your libraries, artwork and progress from your own
+      server, then plays browser-compatible direct streams in the Marquee
+      player through the Marquee server's media route.
     </p>
     <div class="setup-actions">
       <button class="button-paper" onclick={openSettings}>

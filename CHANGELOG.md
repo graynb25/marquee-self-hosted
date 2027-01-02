@@ -3,7 +3,7 @@
 All notable changes to Marquee Self-Hosted. `VERSION` is the version source and
 matches `package.json` and `src-tauri/Cargo.toml`.
 
-## Unreleased
+## 0.2.0 - 2027-01-01
 
 ### Added
 
@@ -55,12 +55,23 @@ matches `package.json` and `src-tauri/Cargo.toml`.
   use Tailscale or bracketed IPv6 addresses to reach a private network.
 - A saved TMDB answer is shown when TMDB rate limits the server, instead of an
   error.
+- Jellyfin and Plex artwork, including posters, backdrops and thumbnails, no
+  longer stay blank when many load at once. They have their own pool of eight
+  permits and wait up to 15 seconds before the busy answer.
 - Two Marquee installs or users connected to the same Jellyfin account no
   longer sign each other out.
 - Connecting a Jellyfin account again replaces its token instead of failing and
   leaving a revoked one behind.
 - Links that open in a new tab no longer report a blocked pop-up when the tab
   opened.
+- In the demo catalogue, opening or adding to My List a title it does not have
+  says it is not in the demo catalogue and to turn on live TMDB data in
+  Settings, instead of showing a different film. It uses the frontend
+  `DEMO_TITLE_MISSING` error code rather than `NO_TMDB_KEY`.
+- The Jellyfin and Plex pages describe playback through the Marquee server's
+  media route, the Jellyfin setup copy mentions the username and password
+  fallback when Quick Connect is off, and Help no longer says web media server
+  playback is not implemented.
 - Clippy 1.100 findings in the P-Stream proxy and Stremio resume filters.
 
 ## 0.1.0 - 2026-12-12
