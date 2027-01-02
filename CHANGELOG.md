@@ -3,7 +3,7 @@
 All notable changes to Marquee Self-Hosted. `VERSION` is the version source and
 matches `package.json` and `src-tauri/Cargo.toml`.
 
-## Unreleased
+## 0.2.0 - 2027-01-01
 
 ### Added
 
